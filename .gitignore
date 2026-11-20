@@ -63,3 +63,4 @@ temp_*.pcm
 !assets/.gitkeep
 .pytest_cache/
 
+models/wakeword/*.tflite
