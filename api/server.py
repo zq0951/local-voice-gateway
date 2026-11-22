@@ -190,14 +190,17 @@ async def trigger_ding():
     return {"status": "ok"}
 
 @app.post("/v1/audio/speak")
-async def speak_text(text: str = Body(..., embed=True)):
-    """让本地音箱主动合成并播报一段文本 (丢入专用抢占式任务队列，耗时 < 1ms，绝不阻塞网络事件循环)"""
+async def speak_text(
+    text: str = Body(..., embed=True),
+    interrupt: bool = Body(True, embed=True),
+):
+    """让本地音箱主动合成并播报一段文本 (interrupt=True 抢占打断旧播报；interrupt=False 顺序排队无损衔接)"""
     clean = text.strip()
     if not clean:
         return JSONResponse(status_code=400, content={"error": "播报文本不能为空"})
 
-    task_id = enqueue_tts(clean, interrupt_previous=True)
-    return {"status": "queued", "task_id": task_id}
+    task_id = enqueue_tts(clean, interrupt_previous=bool(interrupt))
+    return {"status": "queued", "task_id": task_id, "interrupt": bool(interrupt)}
 
 @app.post("/v1/audio/stop")
 async def stop_audio():

@@ -451,6 +451,7 @@ def synthesize_to_wav_bytes(text: str, voice: str = None) -> bytes:
 # ==============================================================================
 _tts_task_queue = queue.Queue()
 _current_task_id = 0
+_queue_generation = 0
 _task_id_lock = threading.Lock()
 _worker_started = False
 _worker_lock = threading.Lock()
@@ -489,9 +490,9 @@ def _tts_worker_loop():
     logger.info("🧵 [TTS Worker]: 异步后台合成队列就绪")
     while True:
         try:
-            task_id, text = _tts_task_queue.get()
+            task_gen, task_id, text = _tts_task_queue.get()
             with _task_id_lock:
-                is_stale = (task_id != _current_task_id)
+                is_stale = (task_gen != _queue_generation)
 
             if is_stale:
                 _tts_task_queue.task_done()
@@ -503,12 +504,12 @@ def _tts_worker_loop():
             _is_synthesizing = True
             try:
                 # 执行模型推理合成 (单线程安全隔离，绝不占死主线程)
-                success = synthesize_and_enqueue(text, check_task_valid=lambda: task_id == _current_task_id)
+                success = synthesize_and_enqueue(text, check_task_valid=lambda: task_gen == _queue_generation)
             finally:
                 _is_synthesizing = False
 
             with _task_id_lock:
-                is_stale = (task_id != _current_task_id)
+                is_stale = (task_gen != _queue_generation)
 
             if success and not is_stale:
                 _notify_event({"event": "tts_playing", "text": text, "task_id": task_id})
@@ -535,9 +536,10 @@ def ensure_tts_worker():
 def enqueue_tts(text: str, interrupt_previous: bool = True) -> int:
     """
     将待播报文本异步排队，并立即返回任务 ID (耗时 < 1ms，绝不挂起 HTTP 接口)。
-    当 interrupt_previous=True 时，自动清空旧积压任务并打断当前音箱发声。
+    当 interrupt_previous=True 时，递增队列代次、清空旧积压任务并打断当前音箱发声；
+    当 interrupt_previous=False 时，复用当前队列代次，按 FIFO 严格顺序合成并无缝衔接播报。
     """
-    global _current_task_id
+    global _current_task_id, _queue_generation
     clean_text = filter_symbols(text)
     if not clean_text:
         return 0
@@ -547,6 +549,9 @@ def enqueue_tts(text: str, interrupt_previous: bool = True) -> int:
     with _task_id_lock:
         _current_task_id += 1
         task_id = _current_task_id
+        if interrupt_previous:
+            _queue_generation += 1
+        task_gen = _queue_generation
 
     if interrupt_previous:
         # 清空所有尚未开始合成的旧文本
@@ -560,16 +565,18 @@ def enqueue_tts(text: str, interrupt_previous: bool = True) -> int:
         from core.playback import stop_playback
         stop_playback()
 
-    _tts_task_queue.put((task_id, clean_text))
-    # 立即广播正在生成状态
-    _notify_event({"event": "tts_generating", "text": clean_text, "task_id": task_id})
+    _tts_task_queue.put((task_gen, task_id, clean_text))
+    # 立即广播正在生成状态（若当前已有段在播放则不强行打断 UI 播报态）
+    if interrupt_previous or not is_tts_active():
+        _notify_event({"event": "tts_generating", "text": clean_text, "task_id": task_id})
     return task_id
 
 def stop_tts():
     """彻底终止所有正在排队、合成中和播放中的 TTS 任务"""
-    global _current_task_id
+    global _current_task_id, _queue_generation
     with _task_id_lock:
-        _current_task_id += 1  # 递增 ID 使得当前正在合成中的任务即使生成完毕也会被废弃
+        _current_task_id += 1
+        _queue_generation += 1  # 递增代次使得当前正在合成中的任务即使生成完毕也会被废弃
     while not _tts_task_queue.empty():
         try:
             _tts_task_queue.get_nowait()
