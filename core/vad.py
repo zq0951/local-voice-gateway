@@ -4,11 +4,12 @@ import wave
 import logging
 import os
 import shutil
+import config
 from config import (
     SAMPLE_RATE, CHANNELS, SAMPLE_WIDTH, CHUNK_SIZE, 
     ENERGY_THRESHOLD, MIN_ENERGY_THRESHOLD, VAD_MULTIPLIER, 
     SILENCE_TIMEOUT, MAX_RECORD_SECONDS, PRE_SPEECH_BUFFER, 
-    CHUNK_DURATION_MS, AUDIO_DUPLEX_MODE
+    CHUNK_DURATION_MS
 )
 from utils.audio import calc_rms
 from core.playback import get_is_playing
@@ -42,7 +43,13 @@ class PyAudioStreamReader:
                 return b''
             try:
                 frames = max(1, n // (2 * CHANNELS))
-                return self.parent.stream.read(frames, exception_on_overflow=False)
+                raw = self.parent.stream.read(frames, exception_on_overflow=False)
+                gain = float(getattr(config, "MIC_INPUT_GAIN", 1.0))
+                if raw and abs(gain - 1.0) > 1e-3:
+                    import numpy as np
+                    arr = np.frombuffer(raw, dtype=np.int16).astype(np.float32) * gain
+                    raw = np.clip(arr, -32768.0, 32767.0).astype(np.int16).tobytes()
+                return raw
             except Exception as e:
                 logger.debug(f"PyAudio 读取音频流异常: {e}")
                 return b''
@@ -112,7 +119,7 @@ def record_audio_until_silence(output_filename="temp_recorded.wav", allow_enroll
     listen_timeout: 尚未开始说话前的最大等待时长(秒)，超时返回 None
     返回: (output_path, trigger_rms)
     """
-    if AUDIO_DUPLEX_MODE == "half" and check_tts_active():
+    if config.AUDIO_DUPLEX_MODE == "half" and check_tts_active():
         while check_tts_active():
             time.sleep(0.05)
         time.sleep(0.2)
@@ -150,10 +157,10 @@ def record_audio_until_silence(output_filename="temp_recorded.wav", allow_enroll
                     elif now - wait_start > listen_timeout:
                         break
 
-                if AUDIO_DUPLEX_MODE == "half" and check_tts_active():
+                if config.AUDIO_DUPLEX_MODE == "half" and check_tts_active():
                     break
             else:
-                if AUDIO_DUPLEX_MODE == "half" and check_tts_active():
+                if config.AUDIO_DUPLEX_MODE == "half" and check_tts_active():
                     # 已在说话中途若被扬声器抢断则截断保存
                     break
 
@@ -179,7 +186,7 @@ def record_audio_until_silence(output_filename="temp_recorded.wav", allow_enroll
                     pre_buffer.pop(0)
                 
                 if rms > calibrated_threshold and rms > MIN_ENERGY_THRESHOLD:
-                    if AUDIO_DUPLEX_MODE == "half" and get_is_playing():
+                    if config.AUDIO_DUPLEX_MODE == "half" and get_is_playing():
                         continue
 
                     is_speaking = True

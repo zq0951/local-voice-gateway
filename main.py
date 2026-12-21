@@ -16,7 +16,7 @@ from core.vad import record_audio_until_silence, create_microphone_stream, is_en
 from core.speaker_verifier import SPEAKER_VERIFIER
 from core.wakeword import WAKEWORD_DETECTOR
 from core.stt import transcribe_audio, init_stt_engine
-from core.tts import init_tts_engine, synthesize_and_enqueue, enqueue_tts, is_tts_active
+from core.tts import init_tts_engine, synthesize_and_enqueue, enqueue_tts, is_tts_active, stop_tts
 from core.audio_device import AudioDeviceManager
 from core.enrollment import VOICEPRINT_MANAGER
 from api.server import app, sync_broadcast_event
@@ -145,6 +145,7 @@ def main_voice_loop():
 
     logger.info(f"📌 当前触发模式: {config.TRIGGER_MODE}")
     logger.info(f"🎙️ 双工模式: {config.AUDIO_DUPLEX_MODE}")
+    logger.info(f"🎚️ 麦克风软件增益: MIC_INPUT_GAIN={config.MIC_INPUT_GAIN:.2f}x (VAD={config.MIN_ENERGY_THRESHOLD}/{config.ENERGY_THRESHOLD})")
     
     # 预载声纹与唤醒模型
     SPEAKER_VERIFIER.reload_profiles()
@@ -231,6 +232,8 @@ def main_voice_loop():
                         if is_hit:
                             triggered = True
                             logger.info(f"🎯 唤醒词命中! ({model_name}, 置信度={score:.2f})")
+                            if config.AUDIO_DUPLEX_MODE == "full" and is_tts_active():
+                                stop_tts()
                             play_ding() # 毫秒级反馈
                             sync_broadcast_event({
                                 "event": "wake_word_detected", 
@@ -269,6 +272,8 @@ def main_voice_loop():
                     continue
 
                 # 声纹匹配成功，直写 ding 提示音消除等待感
+                if config.AUDIO_DUPLEX_MODE == "full" and is_tts_active():
+                    stop_tts()
                 play_ding()
                 logger.info(f"✨ 主人身份确认: {speaker} (置信度: {score:.2f})")
 
@@ -329,6 +334,8 @@ def main_voice_loop():
                         if is_hit:
                             trigger_type = "wakeword"
                             logger.info(f"🎯 [混合模式 - 路径1] 唤醒词命中! ({model_name}, 置信度={score:.2f})")
+                            if config.AUDIO_DUPLEX_MODE == "full" and is_tts_active():
+                                stop_tts()
                             play_ding()
                             sync_broadcast_event({
                                 "event": "wake_word_detected", 
@@ -345,7 +352,7 @@ def main_voice_loop():
                             noise_floor = rms
                         else:
                             noise_floor = (1 - alpha) * noise_floor + alpha * rms
-                        calibrated_threshold = max(config.MIN_ENERGY_THRESHOLD, noise_floor * config.VAD_MULTIPLIER)
+                        calibrated_threshold = max(config.MIN_ENERGY_THRESHOLD, noise_floor * (config.VAD_MULTIPLIER * (1.8 if get_is_playing() else 1.0)))
 
                         now = time.time()
                         if not is_speaking:
@@ -379,6 +386,8 @@ def main_voice_loop():
                                             trigger_type = "voiceprint"
                                             matched_speaker = speaker
                                             logger.info(f"✨ [混合模式 - 路径2] 主人声纹免唤醒直接触发! ({speaker}, 置信度={vp_score:.2f})")
+                                            if config.AUDIO_DUPLEX_MODE == "full" and is_tts_active():
+                                                stop_tts()
                                             play_ding()
                                             break
                                         else:

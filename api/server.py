@@ -117,6 +117,13 @@ _main_async_loop: Optional[asyncio.AbstractEventLoop] = None
 async def _on_fastapi_startup():
     global _main_async_loop
     _main_async_loop = asyncio.get_running_loop()
+    if os.name == "nt":
+        def _win_exception_handler(loop, context):
+            exc = context.get("exception")
+            if isinstance(exc, ConnectionResetError) and getattr(exc, "winerror", None) == 10054:
+                return
+            loop.default_exception_handler(context)
+        _main_async_loop.set_exception_handler(_win_exception_handler)
 
 async def broadcast_event(event_data: dict):
     """向所有连接的外部 Agent 或 Web UI 客户端广播事件"""

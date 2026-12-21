@@ -16,13 +16,26 @@ _current_player_proc = None
 _player_proc_lock = threading.Lock()
 
 class PyAudioPlayer:
-    """跨平台音频播放器包装 (统一包装为与 subprocess.Popen 兼容的对象)"""
+    """跨平台音频播放器包装 (统一包装为与 subprocess.Popen 兼容的对象，自动适配单声道输出设备)"""
     def __init__(self, sample_rate: int, channels: int):
         import pyaudio
         self.p = pyaudio.PyAudio()
+        self.input_channels = max(1, int(channels))
+        out_ch = self.input_channels
+        dev_name = "default"
+        try:
+            info = self.p.get_default_output_device_info()
+            dev_name = str(info.get("name", "default"))
+            max_out = max(1, int(info.get("maxOutputChannels", self.input_channels)))
+            out_ch = min(self.input_channels, max_out)
+        except Exception as e:
+            logger.debug(f"查询默认输出设备声道数失败，按请求声道打开: {e}")
+        self.output_channels = out_ch
+        if self.output_channels != self.input_channels:
+            logger.info(f"🔊 输出设备 '{dev_name}' 仅支持 {self.output_channels} 声道，自动启用实时混音 ({self.input_channels}ch -> {self.output_channels}ch)")
         self.stream = self.p.open(
             format=pyaudio.paInt16,
-            channels=channels,
+            channels=self.output_channels,
             rate=sample_rate,
             output=True
         )
@@ -33,8 +46,15 @@ class PyAudioPlayer:
             self.parent = parent
 
         def write(self, data: bytes):
-            if not self.parent.closed:
+            if not self.parent.closed and data:
                 try:
+                    if self.parent.input_channels == 2 and self.parent.output_channels == 1:
+                        import numpy as np
+                        n = len(data) - (len(data) % 4)
+                        if n <= 0:
+                            return
+                        arr = np.frombuffer(data[:n], dtype=np.int16).reshape(-1, 2)
+                        data = ((arr[:, 0].astype(np.int32) + arr[:, 1].astype(np.int32)) >> 1).astype(np.int16).tobytes()
                     self.parent.stream.write(data)
                 except Exception as e:
                     logger.debug(f"PyAudio 播放写入异常: {e}")
