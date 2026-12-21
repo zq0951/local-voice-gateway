@@ -1,4 +1,15 @@
 import re
+from typing import List
+
+_CODE_BLOCK_RE = re.compile(r"```[\s\S]*?```|~~~[\s\S]*?~~~")
+_BLOCK_FORMULA_RE = re.compile(r"\$\$[\s\S]*?\$\$")
+_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]*\)")
+_INLINE_CODE_RE = re.compile(r"`([^`]*)`")
+_TABLE_RULE_RE = re.compile(r"^[ \t]*\|?[ \t]*:?-{2,}:?[ \t]*(?:\|[ \t]*:?-{2,}:?[ \t]*)+\|?[ \t]*$", re.MULTILINE)
+_QUOTE_HEADING_RE = re.compile(r"^[ \t]{0,3}(?:#{1,6}|>|(?:[-*+]|\d{1,2}[.)]))[ \t]+", re.MULTILINE)
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？!?；;…])")
+_SOFT_BREAK_RE = re.compile(r"[，,、：:\u2014\-—\s]")
 
 
 def simple_t2s(text):
@@ -16,7 +27,7 @@ def simple_t2s(text):
 
 
 def filter_symbols(text):
-    """清洗文本，剔除思维链及不适合 TTS 发音的特殊符号"""
+    """清洗文本，剔除思维链、Markdown 代码块/表格及不适合 TTS 发音的特殊符号"""
     if not text:
         return ""
 
@@ -28,7 +39,16 @@ def filter_symbols(text):
                       flags=re.DOTALL | re.IGNORECASE)
         text = re.sub(rf'</?{tag}>', '', text, flags=re.IGNORECASE)
 
-    # 2. 符号口语化预处理
+    # 2. Markdown 块/图片/链接清洗（代码块替换为“代码略”，表格分隔线/块级公式移除）
+    text = _CODE_BLOCK_RE.sub(' 代码略，', text)
+    text = _BLOCK_FORMULA_RE.sub('', text)
+    text = _IMAGE_RE.sub('', text)
+    text = _LINK_RE.sub(r'\1', text)
+    text = _INLINE_CODE_RE.sub(r'\1', text)
+    text = _TABLE_RULE_RE.sub('', text)
+    text = _QUOTE_HEADING_RE.sub('', text)
+
+    # 3. 符号口语化预处理
     symbol_map = {
         '℃': '度',
         '~': '到',
@@ -46,25 +66,27 @@ def filter_symbols(text):
     for k, v in symbol_map.items():
         text = text.replace(k, v)
 
-    # 3. 移除 Markdown 装饰符
+    # 4. 移除 Markdown 装饰符
     text = text.replace('**', '')
     text = text.replace('__', '')
+    text = text.replace('~~', '')
     text = re.sub(r'^[-\*\#]\s*', '', text, flags=re.MULTILINE)
 
-    # 4. 移除注释风格的括号内容
+    # 5. 移除注释风格的括号内容
     text = re.sub(
         r'[\(\uff08](思考|动作|笑|哭|叹气|语气|暂停|停顿|背景音).*?[\uff09\)]', '', text)
     text = text.replace('(', '').replace(')', '').replace(
         '（', '').replace('）', '')
 
-    # 5. 保留核心标点及中英文数字
-    text = re.sub(r'[^\u4e00-\u9fa5a-zA-Z0-9，。！？.,!?]', '', text)
+    # 6. 保留核心标点及中英文数字与空格（句间空格保留供英文断句）
+    text = re.sub(r'[^\u4e00-\u9fa5a-zA-Z0-9，。！？.,!?\s]', '', text)
+    text = re.sub(r'[ \t]{2,}', ' ', text)
 
     text = text.strip()
     if not text:
         return ""
 
-    # 6. 强力 EOS 注入，防止无终止标点导致的杂音
+    # 7. 强力 EOS 注入，防止无终止标点导致的杂音
     if not re.search(r'[，。！？.,!?]$', text):
         text += "。"
 
@@ -80,3 +102,42 @@ def filter_symbols(text):
         text = text[:-1] + weak_to_strong[text[-1]]
 
     return text
+
+
+def _hard_split(piece: str, max_chars: int) -> List[str]:
+    out: List[str] = []
+    rest = piece
+    while len(rest) > max_chars:
+        window = rest[:max_chars]
+        cut = None
+        for m in _SOFT_BREAK_RE.finditer(window):
+            cut = m.end()
+        if cut is None or cut < max_chars // 3:
+            cut = max_chars
+        chunk = rest[:cut].strip()
+        if chunk:
+            out.append(chunk)
+        rest = rest[cut:].strip()
+    if rest:
+        out.append(rest)
+    return out
+
+
+def split_sentences(text: str, max_chars: int = 80) -> List[str]:
+    """清洗并按句切分文本（单句超长按就近标点硬切），供本地音箱“按句滴灌”秒响播放。"""
+    cleaned = filter_symbols(text)
+    if not cleaned:
+        return []
+
+    sentences: List[str] = []
+    for raw in _SENTENCE_SPLIT_RE.split(cleaned):
+        for line in raw.splitlines():
+            piece = line.strip()
+            if not piece:
+                continue
+            if not any(ch.isalnum() for ch in piece):
+                continue
+            for chunk in _hard_split(piece, max_chars):
+                if any(ch.isalnum() for ch in chunk):
+                    sentences.append(chunk)
+    return sentences

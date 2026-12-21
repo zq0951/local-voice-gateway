@@ -63,6 +63,60 @@ MOSS_MODEL_DIR = os.getenv("MOSS_MODEL_DIR", os.path.join(BASE_DIR, "models/moss
 MOSS_CACHE_DIR = os.getenv("MOSS_CACHE_DIR", os.path.join(MOSS_MODEL_DIR, "hf_cache"))
 
 # ==============================================================================
+# 🔊 多后端语音合成 (TTS) 与缓存 / 滴灌策略配置
+# ==============================================================================
+# 主合成后端:
+# - "moss": 本地离线 CPU MOSS-TTS-Nano (默认，零网费/绝对隐私)
+# - "auto": 按 TTS_FALLBACK_ORDER 自动选用第一个可用后端
+# - "deepseek": DeepSeek 官方 /v1/tools/tts (支持真·流式 PCM 下发)
+# - "mimo": 小米 MiMo TTS (限时免费，8款音色 + 自然语言音色设计)
+# - "doubao3": 火山豆包语音 3.0 (HTTP 流式 PCM，首包约 0.5s，仅支持 3.0 音色)
+# - "doubao": 火山豆包 2.0 SSE (支持佩奇猪音色 + ffmpeg 保时长升调)
+# - "edge": 微软 Edge 在线语音 (免 Key，多音色)
+TTS_PROVIDER = os.getenv("TTS_PROVIDER", "moss").strip().lower() or "moss"
+TTS_FALLBACK_ORDER = [
+    item.strip().lower()
+    for item in os.getenv("TTS_FALLBACK_ORDER", "doubao3,deepseek,mimo,doubao,edge,moss").split(",")
+    if item.strip()
+]
+
+# 通用语音参数与缓存/分句开关
+TTS_VOICE = os.getenv("TTS_VOICE", "").strip()
+TTS_RATE = int(os.getenv("TTS_RATE", "0"))
+TTS_PITCH = int(os.getenv("TTS_PITCH", "0"))
+TTS_CACHE_ENABLED = os.getenv("TTS_CACHE_ENABLED", "true").lower() in ("true", "1", "yes")
+TTS_CACHE_DIR = os.getenv("TTS_CACHE_DIR", os.path.join(BASE_DIR, "models/tts_cache"))
+TTS_CACHE_MAX_MB = int(os.getenv("TTS_CACHE_MAX_MB", "50"))
+TTS_CACHE_MAX_FILES = int(os.getenv("TTS_CACHE_MAX_FILES", "300"))
+TTS_SENTENCE_SPLIT = os.getenv("TTS_SENTENCE_SPLIT", "true").lower() in ("true", "1", "yes")
+TTS_MAX_SENTENCE_CHARS = int(os.getenv("TTS_MAX_SENTENCE_CHARS", "80"))
+TTS_PRELOAD_MOSS = os.getenv("TTS_PRELOAD_MOSS", "false").lower() in ("true", "1", "yes")
+
+# 各云端 TTS 后端独立凭据与音色配置 (仅放 .env，严禁提交 Git)
+DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "").strip()
+DEEPSEEK_TTS_BASE_URL = os.getenv("DEEPSEEK_TTS_BASE_URL", "https://api.deepseek.com").strip()
+TTS_DEEPSEEK_VOICE = os.getenv("TTS_DEEPSEEK_VOICE", "stella").strip()
+
+MIMO_API_KEY = os.getenv("MIMO_API_KEY", "").strip()
+TTS_MIMO_MODEL = os.getenv("TTS_MIMO_MODEL", "mimo-v2.5-tts").strip()
+TTS_MIMO_VOICE = os.getenv("TTS_MIMO_VOICE", "冰糖").strip()
+TTS_MIMO_STYLE = os.getenv("TTS_MIMO_STYLE", "").strip()
+
+DOUBAO_API_KEY = os.getenv("DOUBAO_API_KEY", "").strip()
+TTS_DOUBAO_RESOURCE_ID = os.getenv("TTS_DOUBAO_RESOURCE_ID", "seed-tts-2.0").strip()
+TTS_DOUBAO_SPEAKER = os.getenv("TTS_DOUBAO_SPEAKER", "zh_female_peiqi_uranus_bigtts").strip()
+TTS_DOUBAO_PITCH = int(os.getenv("TTS_DOUBAO_PITCH", "15"))
+
+# 豆包语音 3.0 (HTTP 流式, 仅支持 3.0 音色 multi_*_v3_uranus_bigtts)
+TTS_DOUBAO3_VOICE = os.getenv("TTS_DOUBAO3_VOICE", "multi_female_tuanzi_v3_uranus_bigtts").strip()
+TTS_DOUBAO3_SPEED = float(os.getenv("TTS_DOUBAO3_SPEED", "1.0"))
+TTS_DOUBAO3_PITCH = int(os.getenv("TTS_DOUBAO3_PITCH", "0"))
+# true: fidelity_boost=false，优先缩短首包等待；false: 优先音质
+TTS_DOUBAO3_FAST = os.getenv("TTS_DOUBAO3_FAST", "true").lower() in ("true", "1", "yes")
+
+TTS_EDGE_VOICE = os.getenv("TTS_EDGE_VOICE", "zh-CN-XiaoyiNeural").strip()
+
+# ==============================================================================
 # 🎛️ VAD (人声活动检测) 动态阈值配置
 # ==============================================================================
 ENERGY_THRESHOLD = int(os.getenv("ENERGY_THRESHOLD", "600"))

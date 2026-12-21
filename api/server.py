@@ -12,7 +12,15 @@ from fastapi.middleware.cors import CORSMiddleware
 import config
 from core.playback import play_ding, stop_playback, set_playback_callback
 import core.tts as tts_core
-from core.tts import synthesize_and_enqueue, enqueue_tts, stop_tts, set_tts_event_broadcaster
+from core.tts import (
+    enqueue_tts,
+    get_tts_providers_summary,
+    is_tts_ready,
+    set_tts_event_broadcaster,
+    stop_tts,
+    synthesize_and_enqueue,
+)
+from core.tts_cache import cache_stats, clear_cache
 from core.stt import LOCAL_STT_ENGINE, init_stt_engine, transcribe_audio
 from core.speaker_verifier import SPEAKER_VERIFIER
 from core.wakeword import WAKEWORD_DETECTOR
@@ -28,10 +36,20 @@ LEGACY_CONFIG_FILE = os.path.join(config.BASE_DIR, "models", "runtime_config.jso
 def save_runtime_config():
     try:
         os.makedirs(CONFIG_DIR, exist_ok=True)
+        # 严禁将任何 API Key / Token 写入 runtime_config.json
         data = {
             "trigger_mode": config.TRIGGER_MODE,
             "auto_speak": config.AUTO_SPEAK,
             "wake_word_model": config.WAKE_WORD_MODEL,
+            "tts_provider": getattr(config, "TTS_PROVIDER", "moss"),
+            "tts_voice": getattr(config, "TTS_VOICE", ""),
+            "tts_rate": getattr(config, "TTS_RATE", 0),
+            "tts_pitch": getattr(config, "TTS_PITCH", 0),
+            "tts_doubao_pitch": getattr(config, "TTS_DOUBAO_PITCH", 15),
+            "tts_mimo_model": getattr(config, "TTS_MIMO_MODEL", "mimo-v2.5-tts"),
+            "tts_mimo_style": getattr(config, "TTS_MIMO_STYLE", ""),
+            "tts_sentence_split": getattr(config, "TTS_SENTENCE_SPLIT", True),
+            "tts_cache_enabled": getattr(config, "TTS_CACHE_ENABLED", True),
         }
         with open(RUNTIME_CONFIG_FILE, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
@@ -53,7 +71,25 @@ def load_runtime_config():
                 config.AUTO_SPEAK = data["auto_speak"]
             if "wake_word_model" in data:
                 config.WAKE_WORD_MODEL = data["wake_word_model"]
-            logger.info(f"💾 已从本地存储恢复运行时配置 ({os.path.basename(target_file)}): mode={config.TRIGGER_MODE}, auto_speak={config.AUTO_SPEAK}")
+            if "tts_provider" in data and str(data["tts_provider"]).strip():
+                config.TTS_PROVIDER = str(data["tts_provider"]).strip().lower()
+            if "tts_voice" in data:
+                config.TTS_VOICE = str(data["tts_voice"] or "").strip()
+            if "tts_rate" in data:
+                config.TTS_RATE = int(data["tts_rate"])
+            if "tts_pitch" in data:
+                config.TTS_PITCH = int(data["tts_pitch"])
+            if "tts_doubao_pitch" in data:
+                config.TTS_DOUBAO_PITCH = int(data["tts_doubao_pitch"])
+            if "tts_mimo_model" in data and data["tts_mimo_model"]:
+                config.TTS_MIMO_MODEL = str(data["tts_mimo_model"]).strip()
+            if "tts_mimo_style" in data:
+                config.TTS_MIMO_STYLE = str(data["tts_mimo_style"] or "").strip()
+            if "tts_sentence_split" in data:
+                config.TTS_SENTENCE_SPLIT = bool(data["tts_sentence_split"])
+            if "tts_cache_enabled" in data:
+                config.TTS_CACHE_ENABLED = bool(data["tts_cache_enabled"])
+            logger.info(f"💾 已从本地存储恢复运行时配置 ({os.path.basename(target_file)}): mode={config.TRIGGER_MODE}, auto_speak={config.AUTO_SPEAK}, tts={getattr(config, 'TTS_PROVIDER', 'moss')}")
             # 如果从旧路径读取成功，自动迁移保存至新目录
             if target_file == LEGACY_CONFIG_FILE:
                 save_runtime_config()
@@ -120,6 +156,7 @@ set_playback_callback(_on_playback_state_changed)
 async def get_status():
     has_profiles = bool(SPEAKER_VERIFIER.centroids)
     effective_mode = "wake_word" if (config.TRIGGER_MODE == "voiceprint_passive" and not has_profiles) else config.TRIGGER_MODE
+    providers_info = get_tts_providers_summary()
     return {
         "status": "running",
         "trigger_mode": config.TRIGGER_MODE,
@@ -128,7 +165,11 @@ async def get_status():
         "auto_speak": config.AUTO_SPEAK,
         "wake_word_model": config.WAKE_WORD_MODEL,
         "voiceprint_threshold": config.VOICEPRINT_THRESHOLD,
-        "tts_ready": bool(tts_core.MOSS_SERVICE is not None),
+        "tts_ready": is_tts_ready(),
+        "tts_provider": getattr(config, "TTS_PROVIDER", "moss"),
+        "tts_voice": getattr(config, "TTS_VOICE", ""),
+        "tts_available_providers": [p["id"] for p in providers_info if p["available"]],
+        "tts_cache_enabled": bool(getattr(config, "TTS_CACHE_ENABLED", True)),
         "stt_ready": bool(LOCAL_STT_ENGINE.is_initialized),
         "stt_device": LOCAL_STT_ENGINE.device,
         "registered_speakers": list(SPEAKER_VERIFIER.centroids.keys())
@@ -232,16 +273,26 @@ async def _synthesize_speech_response(payload: dict):
     raw_voice = payload.get("voice")
     clean_voice = str(raw_voice).strip() if isinstance(raw_voice, str) and raw_voice.strip() else None
 
-    if tts_core.MOSS_SERVICE is None:
-        try:
-            await asyncio.to_thread(tts_core.init_tts_engine)
-        except Exception:
-            pass
-    if tts_core.MOSS_SERVICE is None:
+    raw_provider = payload.get("provider")
+    clean_provider = str(raw_provider).strip().lower() if isinstance(raw_provider, str) and raw_provider.strip() else None
+
+    if not is_tts_ready(clean_provider):
+        target_p = (clean_provider or getattr(config, "TTS_PROVIDER", "moss") or "moss").strip().lower()
+        if target_p == "moss":
+            try:
+                await asyncio.to_thread(tts_core.init_tts_engine, True)
+            except Exception:
+                pass
+    if not is_tts_ready(clean_provider):
         return JSONResponse(status_code=503, content={"error": "TTS 引擎不可用或尚未就绪"})
 
     try:
-        wav_bytes = await asyncio.to_thread(tts_core.synthesize_to_wav_bytes, clean_text, clean_voice)
+        wav_bytes = await asyncio.to_thread(
+            tts_core.synthesize_to_wav_bytes,
+            clean_text,
+            clean_voice,
+            clean_provider,
+        )
     except RuntimeError as exc:
         return JSONResponse(status_code=503, content={"error": str(exc)})
     except Exception as exc:
@@ -251,6 +302,73 @@ async def _synthesize_speech_response(payload: dict):
         return JSONResponse(status_code=500, content={"error": "TTS 合成失败或输出无效空音频"})
 
     return Response(content=wav_bytes, media_type="audio/wav")
+
+
+@app.get("/v1/tts/providers")
+async def get_tts_providers():
+    """列出所有已注册的 TTS 后端、当前可用状态与音色目录"""
+    return {
+        "status": "ok",
+        "current_provider": getattr(config, "TTS_PROVIDER", "moss"),
+        "current_voice": getattr(config, "TTS_VOICE", ""),
+        "cache": cache_stats(),
+        "providers": get_tts_providers_summary(),
+    }
+
+
+@app.post("/v1/tts/config")
+async def update_tts_config(payload: dict = Body(default={})):
+    """动态切换 TTS 后端/音色/语速/升调/分句开关（持久化非敏感字段，严禁保存 API Key）"""
+    if not isinstance(payload, dict):
+        return JSONResponse(status_code=400, content={"error": "请求体必须为 JSON 对象"})
+
+    if "provider" in payload and payload["provider"] is not None:
+        prov = str(payload["provider"]).strip().lower()
+        valid_ids = {"auto"} | {p["id"] for p in get_tts_providers_summary()}
+        if prov not in valid_ids:
+            return JSONResponse(status_code=400, content={"error": f"未知的 TTS 后端: {prov}"})
+        config.TTS_PROVIDER = prov
+
+    if "voice" in payload:
+        config.TTS_VOICE = str(payload["voice"] or "").strip()
+    if "rate" in payload and payload["rate"] is not None:
+        config.TTS_RATE = max(-50, min(100, int(payload["rate"])))
+    if "pitch" in payload and payload["pitch"] is not None:
+        config.TTS_PITCH = max(-50, min(50, int(payload["pitch"])))
+    if "doubao_pitch" in payload and payload["doubao_pitch"] is not None:
+        config.TTS_DOUBAO_PITCH = max(0, min(30, int(payload["doubao_pitch"])))
+    if "mimo_model" in payload and payload["mimo_model"]:
+        config.TTS_MIMO_MODEL = str(payload["mimo_model"]).strip()
+    if "mimo_style" in payload:
+        config.TTS_MIMO_STYLE = str(payload["mimo_style"] or "").strip()
+    if "sentence_split" in payload:
+        config.TTS_SENTENCE_SPLIT = bool(payload["sentence_split"])
+    if "cache_enabled" in payload:
+        config.TTS_CACHE_ENABLED = bool(payload["cache_enabled"])
+
+    save_runtime_config()
+    await broadcast_event({
+        "event": "tts_config_changed",
+        "provider": config.TTS_PROVIDER,
+        "voice": config.TTS_VOICE,
+    })
+    return {
+        "status": "ok",
+        "tts_provider": config.TTS_PROVIDER,
+        "tts_voice": config.TTS_VOICE,
+        "tts_rate": config.TTS_RATE,
+        "tts_pitch": config.TTS_PITCH,
+        "tts_doubao_pitch": config.TTS_DOUBAO_PITCH,
+        "tts_sentence_split": config.TTS_SENTENCE_SPLIT,
+        "tts_cache_enabled": config.TTS_CACHE_ENABLED,
+    }
+
+
+@app.post("/v1/tts/cache/clear")
+async def clear_tts_cache_endpoint():
+    """清空本地 TTS 磁盘缓存"""
+    removed = await asyncio.to_thread(clear_cache)
+    return {"status": "ok", "removed": removed}
 
 
 @app.post("/v1/audio/speech")

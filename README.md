@@ -17,10 +17,12 @@
    - 识别结果自动附带 `[说话人:xxx]` 标签，可直接作为 Prompt 注入给大模型。
 3. **极速感官反馈机制 (`ding.pcm`)**：
    - 在人声截断且身份确认的瞬间，内存直写双声道平滑包络线提示音到声卡缓冲区，大幅消灭大模型首字生成前的“等待焦虑感”。
-4. **纯本地离线隐私 (免 Docker 原生跨平台)**：
+4. **多后端插件化 TTS + 离线隐私兜底 (免 Docker 原生跨平台)**：
    - 语音识别原生支持本地 SenseVoiceSmall (FunASR) 进程内直接推理，彻底摆脱 Docker 依赖与网络端口开销，Windows / macOS / Linux 均可通过 Python 一键拉起；
    - 同时向下兼容 WebSocket 远程识别（支持将 ASR 跑在独立 Docker 或远端 GPU 算力机上）；
-   - 语音合成支持本地离线 TTS，不产生任何云端 API 调用费用，保护绝对声音隐私。
+   - **6 后端插件化语音合成 (`core/tts_providers/`)**：默认保持纯本地离线 **`moss`**（MOSS-TTS-Nano，零费用/绝对隐私）；按需在 `.env` 设为 `auto` 或指定云端后端即可启用 **`doubao3`** / **`deepseek`** / **`mimo`** / **`doubao`** / **`edge`**，且云端为主时本地 MOSS 自动**懒加载**；
+   - **原子磁盘 WAV 缓存 (`models/tts_cache/`)**：按 `sha1(text + provider + flavor)` 落盘（Key 绝不进键），`.part` 临时文件 + RIFF 头完整性校验 + Windows 占用重试原子换名，默认上限 `50MB / 300 条` LRU 淘汰；
+   - **Markdown 清洗 + 按句滴灌 + 流式无缝续播**：代码块自动替换为「代码略」、剔除图片/链接 URL/块级公式，长回复按句末标点与 80 字上限切句入队；支持 `doubao3` / `deepseek` 原生 24 kHz PCM 真·流式边收边播。
 5. **标准接口与 Agent / MCP 原生兼容**：
    - 提供 `/v1/audio/speak` 主动播报接口、`/v1/system/mode` 动态切模接口，以及 `/v1/events` 实时事件流，可秒级包装为 MCP Server 或 DSH 插件。
 
@@ -131,7 +133,8 @@ docker compose down
 
 - **模型与持久化挂载 (`volumes`)**：
   - `./models/campplus.onnx` & `./models/wakeword`：宿主机模型文件直接透传进入容器，保障混合双模（Hybrid）开箱即用；
-  - `./models/config`：挂载运行时配置目录，容器内通过 REST API 修改的触发模式与自动朗读设置在容器重启/重建后仍完整持久化；
+  - `./models/config`：挂载运行时配置目录，容器内通过 REST API 修改的触发模式、自动朗读及非敏感 TTS 设置在容器重启/重建后仍完整持久化；
+  - `./models/tts_cache`：挂载本地 TTS 原子 WAV 缓存目录（默认上限 `50MB / 300 条` LRU），避免容器重建后重复消耗云端字符额度；
   - `./models/voice_profiles`：挂载用户生物声纹特征库，录入与采样数据在宿主机持久存储；
   - 移除了旧版全目录 `- .:/app` 挂载，彻底消除宿主机工作区对 Docker 镜像构建产物的覆盖遮蔽。
 - **硬件声卡透传 (`devices: ["/dev/snd:/dev/snd"]` + `privileged: true`)**：
@@ -143,6 +146,27 @@ docker compose down
 
 ---
 
+## 🔊 多后端语音合成 (TTS) 配置与回退排序
+
+网关默认保持纯本地离线 `TTS_PROVIDER=moss`（不主动访问外网）。如需更快的流式首包延迟与更丰富的音色，可在本地 `.env`（参考 `.env.example`，**严禁提交 `.env` 至 Git**）中按需配置 BYOK 云端 Key 并将 `TTS_PROVIDER` 设为 `auto` 或指定后端：
+
+| 后端 ID | 服务 / 协议 | 流式能力 | 默认音色 | 关键环境变量 | 说明 |
+|---|---|---|---|---|---|
+| `doubao3` | 火山豆包语音 3.0 (`voice.cn-beijing.volces.com` HTTP JSONL) | 是 (PCM) | `multi_female_tuanzi_v3_uranus_bigtts` | `DOUBAO_API_KEY`, `TTS_DOUBAO3_VOICE`, `TTS_DOUBAO3_SPEED`, `TTS_DOUBAO3_PITCH`, `TTS_DOUBAO3_FAST` | 实测首包约 `0.5s`，仅支持 3.0 音色（如 `multi_*_v3_uranus_bigtts`）；`TTS_DOUBAO3_FAST=true` 时设 `fidelity_boost=false` 优先低延迟 |
+| `deepseek` | DeepSeek 官方 `/v1/tools/tts` | 是 (PCM) | `stella` | `DEEPSEEK_API_KEY`, `DEEPSEEK_TTS_BASE_URL`, `TTS_DEEPSEEK_VOICE` | 实测首包约 `1.1s`，支持 `stella`（女声）/ `tide`（男声） |
+| `mimo` | 小米 `mimo-v2.5-tts` (`/v1/chat/completions`) | 否 (WAV) | `冰糖` | `MIMO_API_KEY`, `TTS_MIMO_MODEL`, `TTS_MIMO_VOICE`, `TTS_MIMO_STYLE` | 内置 8 款音色，也支持 `mimo-v2.5-tts-voicedesign` 自然语言描述造音色 |
+| `doubao` | 火山豆包 2.0 (`openspeech.bytedance.com` SSE) | 否 (MP3→WAV) | `zh_female_peiqi_uranus_bigtts` | `DOUBAO_API_KEY`, `TTS_DOUBAO_RESOURCE_ID`, `TTS_DOUBAO_SPEAKER`, `TTS_DOUBAO_PITCH` | 2.0 专用；支持 `ffmpeg` 保时长本地升调（默认 `+15%`） |
+| `edge` | 微软 Edge TTS (`edge-tts>=7.3.1,<8`) | 否 (MP3→WAV) | `zh-CN-XiaoyiNeural` | `TTS_EDGE_VOICE`, `TTS_RATE`, `TTS_PITCH` | 免 Key、自动读系统代理并带退避重试 |
+| `moss` | 本地 CPU `MOSS-TTS-Nano` | 否 (离线) | `default` | `MOSS_MODEL_DIR`, `TTS_PRELOAD_MOSS` | 零费用、绝对隐私的最终离线兜底；主后端非 `moss` 时默认懒加载 |
+
+- **默认回退链 (`TTS_FALLBACK_ORDER`)**：`doubao3,deepseek,mimo,doubao,edge,moss`（按流式首包延迟与可用性排序：`doubao3` 最快流式 → `deepseek` 次之流式 → `mimo` 免费/风格化 → `doubao` 2.0 特色音色 → `edge` 免 Key 兜底 → `moss` 离线保底）。
+- **密钥隔离原则**：所有 API Key 仅读取自环境变量或本地 `.env`；`POST /v1/tts/config` 与 `models/config/runtime_config.json` **仅保存后端名、音色、语速、升调、分句与缓存开关等非敏感字段**，绝不落盘或回显任何密钥。
+- **缓存与分句**：默认开启 `TTS_CACHE_ENABLED=true`（`models/tts_cache/`，上限 `50MB / 300 条` LRU）与 `TTS_SENTENCE_SPLIT=true`（单句上限 `TTS_MAX_SENTENCE_CHARS=80`）；同一句重复播报直接命中缓存免计费秒播。
+
+> 注意：火山豆包 `DOUBAO_API_KEY` 需在「豆包语音控制台 → API Key 管理」申请专用语音 Key（纯 UUID 格式），**不可**填火山方舟大模型的 `ark-` Key。
+
+---
+
 ## 📡 对外接口契约 (API & Event Contract)
 
 Local Voice Gateway 遵循开箱即用的 REST + WebSocket 标准契约。外部 Agent、前端插件（如 DeepSeek Harness UI）或第三方系统均可基于此协议进行双向集成。
@@ -151,7 +175,7 @@ Local Voice Gateway 遵循开箱即用的 REST + WebSocket 标准契约。外部
 
 | 端点 (Endpoint) | 方法 | 请求体 (Payload) | 返回示例 (Response) | 说明 |
 |---|---|---|---|---|
-| `/v1/system/status` | `GET` | 无 | `{"status":"running","trigger_mode":"hybrid","audio_duplex_mode":"half","auto_speak":true,"registered_speakers":["peter"]}` | 获取网关运行状态、模式、双工配置与已注册声纹 |
+| `/v1/system/status` | `GET` | 无 | `{"status":"running","trigger_mode":"hybrid","audio_duplex_mode":"half","auto_speak":true,"tts_ready":true,"tts_provider":"auto","tts_voice":"","tts_available_providers":["doubao3","deepseek","mimo","doubao","edge","moss"],"tts_cache_enabled":true,"registered_speakers":["peter"]}` | 获取网关运行状态、模式、双工配置、TTS 就绪态与已注册声纹 |
 | `/v1/system/mode` | `POST` | `{"mode": "hybrid"}` | `{"status":"ok","current_mode":"hybrid"}` | 动态切换触发模式 (`wake_word` / `voiceprint_passive` / `hybrid`) |
 | `/v1/system/autospeak` | `POST` | `{"enabled": true}` | `{"status":"ok","auto_speak":true}` | 动态切换回复自动朗读开关 (闭嘴开关联动) |
 | `/v1/system/wakeword` | `GET` | 无 | `{"current_model":"hey_jarvis","threshold":0.5,"available_models":["hey_jarvis","alexa"]}` | 查询当前唤醒词模型及可用模型列表 |
@@ -161,11 +185,19 @@ Local Voice Gateway 遵循开箱即用的 REST + WebSocket 标准契约。外部
 
 | 端点 (Endpoint) | 方法 | 请求体 (Payload) | 返回示例 (Response) | 说明 |
 |---|---|---|---|---|
-| `/v1/audio/speak` | `POST` | `{"text": "你好，我是 Jarvis"}` | `{"status":"queued","task_id":"..."}` | 放入抢占式 TTS 合成并排队朗读，毫秒级响应不阻塞网络 |
+| `/v1/audio/speak` | `POST` | `{"text": "你好，我是 Jarvis", "interrupt": true}` | `{"status":"queued","task_id":1,"interrupt":true}` | 放入 TTS 队列朗读（`interrupt=true` 抢占打断，`false` 顺序无损衔接；开启 `TTS_SENTENCE_SPLIT` 时自动按句滴灌秒响） |
 | `/v1/audio/stop` | `POST` | 无 | `{"status":"ok"}` | 立即中断当前正在朗读的音频并清空队列 (闭嘴) |
 | `/v1/audio/ding` | `POST` | 无 | `{"status":"ok"}` | 内存直写触发一次低延迟 `ding.pcm` 提示音 |
 | `/v1/audio/transcriptions` / `/v1/audio/stt` | `POST` (`multipart/form-data`) | `file` 或 `audio` 音频文件（可选 `language`, `use_itn`, `response_format`） | `{"text":"你好","language":"zh","emotion":"NEUTRAL","event":"Speech","is_speech":true}` | 离线 SenseVoice STT 转写（兼容 OpenAI `/v1/audio/transcriptions` 与 `audio` 字段） |
-| `/v1/audio/speech` / `/v1/audio/tts` | `POST` (`application/json`) | `{"input": "整段待合成文本", "voice": "可选音色"}`（兼容 `text` 字段） | `audio/wav` 二进制音频流 | 离线 MOSS-TTS-Nano 整段单次合成接口（不分句切分，返回标准 16-bit PCM WAV） |
+| `/v1/audio/speech` / `/v1/audio/tts` | `POST` (`application/json`) | `{"input": "整段待合成文本", "voice": "可选音色", "provider": "可选后端"}`（兼容 `text` 字段） | `audio/wav` 二进制音频流 | 多后端整段单次 TTS 合成接口（复用回退链与磁盘缓存，返回标准 16-bit PCM WAV） |
+
+### 2.5 TTS 引擎与缓存管理 REST API
+
+| 端点 (Endpoint) | 方法 | 请求体 (Payload) | 返回示例 (Response) | 说明 |
+|---|---|---|---|---|
+| `/v1/tts/providers` | `GET` | 无 | `{"status":"ok","current_provider":"auto","current_voice":"","cache":{"files":1,"bytes":36524},"providers":[...]}` | 列出全部 6 个已注册 TTS 后端、可用状态、音色目录与缓存统计 |
+| `/v1/tts/config` | `POST` | `{"provider":"auto","voice":"","rate":0,"pitch":0,"doubao_pitch":15,"mimo_model":"mimo-v2.5-tts","mimo_style":"","sentence_split":true,"cache_enabled":true}` | `{"status":"ok","tts_provider":"auto",...}` | 热切换 TTS 后端与非敏感参数并持久化（**严禁传入或落盘 API Key**） |
+| `/v1/tts/cache/clear` | `POST` | 无 | `{"status":"ok","removed":12}` | 清空 `models/tts_cache/` 下的本地音频缓存 |
 
 ### 3. 声纹识别与向导式录入 REST API
 
@@ -188,7 +220,9 @@ Local Voice Gateway 遵循开箱即用的 REST + WebSocket 标准契约。外部
 | `wake_word_detected` | `{"model": "hey_jarvis", "score": 0.85}` | 关键词唤醒命中 |
 | `playback_started` / `tts_playing` | 无 | 本地音箱开始播放回复音频 |
 | `playback_idle` / `playback_stopped` / `tts_idle` | 无 | 本地音箱播报结束，恢复待机或聆听态 |
-| `tts_generating` | 无 | 本地 TTS 正在执行语音合成 |
+| `tts_generating` | `{"text": "...", "task_id": 1}` | TTS 正在执行语音合成 |
+| `tts_stopped` | 无 | 主动调用 `/v1/audio/stop` 打断并清空播报队列 |
+| `tts_config_changed` | `{"provider": "auto", "voice": ""}` | TTS 后端或默认音色已热切换 |
 | `mode_changed` | `{"new_mode": "wake_word"}` | 网关触发模式被修改 |
 | `autospeak_changed` | `{"enabled": true}` | 自动朗读回复开关状态变更 |
 | `enroll_started` / `enroll_step_recorded` / `enroll_finished` / `enroll_aborted` | 会话详细进度数据 | 声纹录入向导各阶段状态广播 |
@@ -274,5 +308,5 @@ python mcp_server.py
 | **语音识别 & VAD** | SenseVoiceSmall & FSMN-VAD | 阿里巴巴达摩院 / FunASR | [Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0) | [FunASR ModelScope](https://modelscope.cn/models/iic/SenseVoiceSmall) |
 | **语音合成** | MOSS-TTS-Nano | 复旦大学自然语言处理实验室 (OpenMOSS) | [MOSS-TTS 社区开源许可 / Apache 2.0](https://github.com/OpenMOSS/MOSS-TTS-Nano) | [OpenMOSS GitHub](https://github.com/OpenMOSS/MOSS-TTS-Nano) |
 
-使用者需保证遵守上述模型各自的许可限制。因超出许可范围使用或二次商用模型所产生的法律风险，由使用者自行承担。
+使用者需保证遵守上述模型各自的许可限制。若自行启用云端 TTS 后端（火山豆包 / DeepSeek / 小米 MiMo / 微软 Edge），均遵循 BYOK（自备 Key）原则，调用费用、隐私与合规须遵守对应平台的服务协议。因超出许可范围使用或二次商用模型所产生的法律风险，由使用者自行承担。
 

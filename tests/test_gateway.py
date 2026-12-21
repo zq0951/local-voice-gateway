@@ -242,6 +242,15 @@ import wave
 class TestGatewayTts(unittest.TestCase):
     """测试 HTTP 整段单次 TTS 接口与 WAV 编码"""
 
+    @classmethod
+    def setUpClass(cls):
+        cls.orig_tts_provider = config.TTS_PROVIDER
+        config.TTS_PROVIDER = "moss"
+
+    @classmethod
+    def tearDownClass(cls):
+        config.TTS_PROVIDER = cls.orig_tts_provider
+
     def setUp(self):
         self.client = TestClient(app)
 

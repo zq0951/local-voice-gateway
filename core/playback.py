@@ -289,11 +289,14 @@ def create_audio_player():
             return None
 
 def playback_worker(audio_queue: queue.Queue):
-    """音频播放工作线程：从队列拉取原始双声道 PCM 字节并直写播放管道，支持平滑播放与即时打断"""
+    """音频播放工作线程：从队列拉取原始双声道 PCM 字节并直写播放管道，支持流式无缝续播与即时打断"""
     global _current_player_proc
     player_proc = None
+    stream_start = None
+    stream_audio_sec = 0.0
+    just_created = False
 
-    bytes_per_sec = HW_SAMPLE_RATE * PLAYBACK_CHANNELS * 2  # 16000 * 2 * 2 = 64000 字节/秒
+    bytes_per_sec = HW_SAMPLE_RATE * PLAYBACK_CHANNELS * 2
 
     while True:
         try:
@@ -305,16 +308,29 @@ def playback_worker(audio_queue: queue.Queue):
                     if _current_player_proc is player_proc:
                         _current_player_proc = None
                 player_proc = None
+                stream_start = None
+                stream_audio_sec = 0.0
+                just_created = False
                 set_is_playing(False)
             continue
 
         if chunk is None:
             if player_proc:
+                if stream_start is not None:
+                    drain_target = stream_audio_sec + (0.08 if just_created else 0.04)
+                    while time.monotonic() - stream_start < drain_target:
+                        with _player_proc_lock:
+                            if _current_player_proc is not player_proc or player_proc is None:
+                                break
+                        time.sleep(0.02)
                 _close_player(player_proc)
                 with _player_proc_lock:
                     if _current_player_proc is player_proc:
                         _current_player_proc = None
                 player_proc = None
+                stream_start = None
+                stream_audio_sec = 0.0
+                just_created = False
             set_is_playing(False)
             audio_queue.task_done()
             continue
@@ -328,7 +344,6 @@ def playback_worker(audio_queue: queue.Queue):
         set_is_playing(True)
         logger.info(f"🔊 [扬声器开始发声]: 时长 {total_audio_sec:.1f}s, 写入播放通道...")
 
-        just_created = False
         if player_proc is None or (hasattr(player_proc, "poll") and player_proc.poll() is not None):
             player_proc = create_audio_player()
             with _player_proc_lock:
@@ -336,23 +351,31 @@ def playback_worker(audio_queue: queue.Queue):
 
             if player_proc is None:
                 logger.error("❌ 无法创建音频播放器，丢弃该段音频")
+                stream_start = None
+                stream_audio_sec = 0.0
+                just_created = False
                 set_is_playing(False)
                 audio_queue.task_done()
                 continue
 
+            stream_start = time.monotonic()
+            stream_audio_sec = 0.0
             # 硬件 DAC 建立缓冲：首段先注入 100ms 静音防止开头音节被硬件吃掉
             silence_padding = b'\x00' * int(bytes_per_sec * 0.10)
             try:
                 player_proc.stdin.write(silence_padding)
                 player_proc.stdin.flush()
+                stream_audio_sec += 0.10
                 just_created = True
             except Exception as e:
                 logger.debug(f"写入初始静音缓冲: {e}")
+        elif stream_start is None:
+            stream_start = time.monotonic()
+            stream_audio_sec = 0.0
 
-        # 分片流式写入播放器 (每片 80ms = 5120 字节)
+        # 分片流式写入播放器 (每片 80ms)
         slice_size = int(bytes_per_sec * 0.08)
         offset = 0
-        t_start = time.monotonic()
         interrupted = False
 
         try:
@@ -368,30 +391,31 @@ def playback_worker(audio_queue: queue.Queue):
                 player_proc.stdin.flush()
                 offset = end_pos
 
-                # 动态控制写入节奏：让管道预缓冲保持在 0.8s~1.2s 充裕区间，彻底杜绝 Docker 调度抖动引发的欠载破音 (Buffer Underrun)
-                written_sec = offset / bytes_per_sec
-                elapsed_sec = time.monotonic() - t_start
+                # 动态控制写入节奏：让管道预缓冲保持在 0.8s~1.2s 充裕区间，彻底杜绝欠载破音
+                written_sec = stream_audio_sec + (offset / bytes_per_sec)
+                elapsed_sec = time.monotonic() - stream_start
                 lead_sec = written_sec - elapsed_sec
                 if lead_sec > 1.2:
                     time.sleep(lead_sec - 0.8)
                 else:
                     time.sleep(0.005)
 
-            # 数据全部注入管道后，等待硬件自然播放完毕剩余缓冲
+            stream_audio_sec += total_audio_sec
+
+            # 若队列里已有下一段（流式帧或下一句），立即无缝续写；否则等待当前缓冲排空并随时响应新入队帧
             if not interrupted:
-                # 总播放等待时长需计入: 音频本身时长 + 首次打开设备的前置静音补偿(100ms) + 声卡硬件缓冲区排空余量(80ms)
-                hardware_drain_margin = 0.08 + (0.10 if just_created else 0.0)
-                total_wait_sec = (chunk_len / bytes_per_sec) + hardware_drain_margin
-                while True:
+                hardware_drain_margin = 0.08
+                total_wait_sec = stream_audio_sec + hardware_drain_margin
+                while audio_queue.empty():
                     with _player_proc_lock:
                         if _current_player_proc is not player_proc or player_proc is None:
                             interrupted = True
                             break
-                    elapsed_sec = time.monotonic() - t_start
+                    elapsed_sec = time.monotonic() - stream_start
                     if elapsed_sec >= total_wait_sec:
                         logger.info("✅ [扬声器播放完毕]: 音频已完整播放")
                         break
-                    time.sleep(min(0.05, max(0.01, total_wait_sec - elapsed_sec)))
+                    time.sleep(min(0.03, max(0.005, total_wait_sec - elapsed_sec)))
 
         except (BrokenPipeError, OSError) as e:
             err_details = ""
@@ -403,6 +427,9 @@ def playback_worker(audio_queue: queue.Queue):
             logger.error(f"❌ 播放器音频通道异常关闭: {e} {f'(底层报错: {err_details})' if err_details else ''}")
             _close_player(player_proc)
             player_proc = None
+            stream_start = None
+            stream_audio_sec = 0.0
+            just_created = False
             with _player_proc_lock:
                 if _current_player_proc is player_proc:
                     _current_player_proc = None
@@ -410,6 +437,9 @@ def playback_worker(audio_queue: queue.Queue):
             logger.error(f"❌ 播放器流式写入异常: {e}")
             _close_player(player_proc)
             player_proc = None
+            stream_start = None
+            stream_audio_sec = 0.0
+            just_created = False
             with _player_proc_lock:
                 if _current_player_proc is player_proc:
                     _current_player_proc = None

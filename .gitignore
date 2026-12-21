@@ -62,5 +62,6 @@ temp_*.pcm
 # Generated assets and test cache
 !assets/.gitkeep
 .pytest_cache/
+models/tts_cache/
 
 models/wakeword/*.tflite
