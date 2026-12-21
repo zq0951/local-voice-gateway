@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "local-voice-gateway"
 version = "0.1.1"
-description = "Local physical voice gateway with offline wake-word, voiceprint recognition, FunASR STT and MOSS-TTS."
+description = "Local-first physical voice gateway with offline wake-word, voiceprint recognition, FunASR STT, and pluggable cloud/local TTS."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }

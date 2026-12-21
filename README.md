@@ -1,8 +1,13 @@
-# Local Voice Gateway (本地语音交互网关)
+# Local Voice Gateway (本地优先语音交互网关)
 
-**Local Voice Gateway** 是一个专为 AI Agent（DeepSeek Harness、Claude、Cursor、OpenClaw 等）打造的**纯本地、低延迟物理交互网关**。
+**Local Voice Gateway** 是一个专为 AI Agent（DeepSeek Harness、Claude、Cursor、OpenClaw 等）打造的**本地优先（Local-First）、低延迟物理语音交互网关**。
 
-它负责接管本地操作系统的麦克风与音响，完成从「环境拾音 → 自适应 VAD → 关键词唤醒 / 声纹辨识 → 极速音效反馈 → 本地 STT/TTS」的全链路调度，并通过标准 REST API 与 WebSocket 事件流将语音感知与发声能力暴露给外部 Agent。
+它负责接管本地操作系统的麦克风与音响，完成从「环境拾音 → 自适应 VAD → 关键词唤醒 / 声纹辨识 → 极速音效反馈 → 本地离线 STT → 云端/本地插件化 TTS」的全链路调度，并通过标准 REST API 与 WebSocket 事件流将语音感知与发声能力暴露给外部 Agent。
+
+> 💡 **架构定位：本地感知 + 推荐云端 TTS（可配纯本地）**
+> - **感知与识别全程本地离线**：拾音、自适应 VAD、唤醒词（OpenWakeWord）、CAM++ 声纹识别、FunASR/SenseVoice STT 均在本机离线完成，原始麦克风音频默认不出本机；
+> - **发声（TTS）默认推荐云端**：轻量本地 CPU 合成模型在自然度、情感表现与延迟上仍明显弱于云端大模型 TTS，日常交互**推荐优先配置合适的云端 TTS**（如 `doubao3` 豆包 3.0、`deepseek` 流式 PCM，或免 Key 的 `edge` / `mimo`）以获得最佳听感；
+> - **支持 100% 纯本地离线**：若处于无网环境或有严格隐私隔离要求，只需在 `.env` 中设置 `TTS_PROVIDER=moss`（并下载本地 `MOSS-TTS-Nano` 模型），即可切换为纯本地离线模式（绝不主动发起外网 TTS 请求）。
 
 ---
 
@@ -17,10 +22,10 @@
    - 识别结果自动附带 `[说话人:xxx]` 标签，可直接作为 Prompt 注入给大模型。
 3. **极速感官反馈机制 (`ding.pcm`)**：
    - 在人声截断且身份确认的瞬间，内存直写双声道平滑包络线提示音到声卡缓冲区，大幅消灭大模型首字生成前的“等待焦虑感”。
-4. **多后端插件化 TTS + 离线隐私兜底 (免 Docker 原生跨平台)**：
+4. **本地离线感知 + 插件化云端/本地 TTS (免 Docker 原生跨平台)**：
    - 语音识别原生支持本地 SenseVoiceSmall (FunASR) 进程内直接推理，彻底摆脱 Docker 依赖与网络端口开销，Windows / macOS / Linux 均可通过 Python 一键拉起；
    - 同时向下兼容 WebSocket 远程识别（支持将 ASR 跑在独立 Docker 或远端 GPU 算力机上）；
-   - **6 后端插件化语音合成 (`core/tts_providers/`)**：默认保持纯本地离线 **`moss`**（MOSS-TTS-Nano，零费用/绝对隐私）；按需在 `.env` 设为 `auto` 或指定云端后端即可启用 **`doubao3`** / **`deepseek`** / **`mimo`** / **`doubao`** / **`edge`**，且云端为主时本地 MOSS 自动**懒加载**；
+   - **6 后端插件化语音合成 (`core/tts_providers/`)**：**推荐在 `.env` 中使用 `TTS_PROVIDER=auto`（或指定云端后端）启用 `doubao3` / `deepseek` / `mimo` / `doubao` / 免 Key `edge`** 以获得最佳效果与流式低延迟，云端为主时本地 MOSS 自动**懒加载**不占内存；同时也支持设为 `TTS_PROVIDER=moss` 锁定纯本地离线 `MOSS-TTS-Nano`（零费用/绝不外连）或作为断网兜底；
    - **原子磁盘 WAV 缓存 (`models/tts_cache/`)**：按 `sha1(text + provider + flavor)` 落盘（Key 绝不进键），`.part` 临时文件 + RIFF 头完整性校验 + Windows 占用重试原子换名，默认上限 `50MB / 300 条` LRU 淘汰；
    - **Markdown 清洗 + 按句滴灌 + 流式无缝续播**：代码块自动替换为「代码略」、剔除图片/链接 URL/块级公式，长回复按句末标点与 80 字上限切句入队；支持 `doubao3` / `deepseek` 原生 24 kHz PCM 真·流式边收边播。
 5. **标准接口与 Agent / MCP 原生兼容**：
@@ -58,17 +63,27 @@
 - **模型自动下载向导**：若本地缺失模型，会自动引导从阿里 ModelScope 镜像源极速下载 FunASR 与 MOSS-TTS 预训练权重（无需翻墙与账号）。
 
 > 💡 你也可以随时通过专属工具按需管理与拉取模型：
+> - **`FunASR`（约 1.2GB）** 为本地离线语音识别核心，建议下载；
+> - **`MOSS-TTS`（约 2.5GB）** 为**可选项**：使用云端 TTS 可直接跳过，仅在需要纯本地离线发声或断网兜底时按需下载。
 > ```bash
-> python utils/download_models.py --funasr   # 仅下载 FunASR 识别模型 (约 1.2GB)
-> python utils/download_models.py --moss     # 仅下载 MOSS-TTS 合成模型 (约 2.5GB)
+> python utils/download_models.py --funasr   # 仅下载 FunASR 离线识别模型 (约 1.2GB，推荐)
+> python utils/download_models.py --moss     # 可选：下载 MOSS-TTS 纯本地离线合成模型 (约 2.5GB)
 > python utils/download_models.py --all      # 一键拉取全部模型
 > ```
 
-### 2. 准备声纹采样 (可选)
+### 2. 配置 `.env` 选择 TTS 模式（推荐云端 / 可选纯本地）
+先复制配置模板（**严禁提交 `.env` 至 Git**）：
+```bash
+cp .env.example .env      # Windows CMD: copy .env.example .env
+```
+- **模式 A（推荐 · 效果最佳）**：保留 `.env.example` 中的 `TTS_PROVIDER=auto`，按需填入 `DOUBAO_API_KEY`（豆包 3.0，首包 ~0.5s 流式）、`DEEPSEEK_API_KEY`（DeepSeek 流式）或 `MIMO_API_KEY`；不填任何 Key 也会自动走免 Key 的 `edge` 在线音色。
+- **模式 B（纯本地离线）**：将 `.env` 设为 `TTS_PROVIDER=moss`，并执行 `python utils/download_models.py --moss` 下载本地模型（注：未创建 `.env` 时代码底层默认保守回落为 `moss`，防止未经配置主动联网）。
+
+### 3. 准备声纹采样 (可选)
 - 启动网关后，可在前端 WebUI 面板一键引导录入 3 句短语完成采样；
 - 也可在 `models/voice_profiles/<你的名字>/` 目录下直接放入 3~5 段个人纯净朗读的 `.wav` 音频（16kHz 单声道）。
 
-### 3. 一键启动
+### 4. 一键启动
 
 - **Linux / macOS**：
   ```bash
@@ -95,7 +110,8 @@
 # 至少拉取 CAM++ 声纹与唤醒词模型 (约 30MB，避免宿主机因缺失文件被 Docker 误创建为空目录)
 python utils/download_models.py --campplus --wakeword
 
-# 若需在容器内进行纯本地语音识别与离线合成，请一并拉取大模型：
+# 拉取本地离线语音识别模型（推荐）；仅在需要纯本地离线 TTS 或断网兜底时再追加 --moss
+# python utils/download_models.py --funasr
 # python utils/download_models.py --funasr --moss
 ```
 
@@ -111,7 +127,7 @@ docker compose build
 
 ### 3. 启动容器
 
-直接在项目根目录下启动网关单容器（内置纯本地离线 ASR、声纹与 TTS 推理）：
+直接在项目根目录下启动网关单容器（内置本地离线唤醒词、声纹与 STT，并支持接入云端 TTS 或纯本地 MOSS-TTS）：
 
 ```bash
 docker compose up
@@ -148,7 +164,9 @@ docker compose down
 
 ## 🔊 多后端语音合成 (TTS) 配置与回退排序
 
-网关默认保持纯本地离线 `TTS_PROVIDER=moss`（不主动访问外网）。如需更快的流式首包延迟与更丰富的音色，可在本地 `.env`（参考 `.env.example`，**严禁提交 `.env` 至 Git**）中按需配置 BYOK 云端 Key 并将 `TTS_PROVIDER` 设为 `auto` 或指定后端：
+由于本地轻量 CPU 模型与云端大模型在自然度、情感和延迟上存在明显差距，**日常默认推荐搭配云端 TTS 使用**（复制 `.env.example` 为 `.env`，保持 `TTS_PROVIDER=auto` 或指定云端后端，BYOK 填入对应 Key 或使用免 Key 的 `edge`；**严禁提交 `.env` 至 Git**）。
+
+如需 **100% 纯本地离线运行**（无网环境或严格隐私隔离），只需在 `.env` 中设置 `TTS_PROVIDER=moss`（并提前下载本地 `MOSS-TTS-Nano` 模型），网关将强制仅使用本地推理，绝不主动访问外网。若未创建 `.env`，代码底层也会保守默认回落为 `moss` 避免未经配置主动外连。
 
 | 后端 ID | 服务 / 协议 | 流式能力 | 默认音色 | 关键环境变量 | 说明 |
 |---|---|---|---|---|---|
@@ -159,6 +177,10 @@ docker compose down
 | `edge` | 微软 Edge TTS (`edge-tts>=7.3.1,<8`) | 否 (MP3→WAV) | `zh-CN-XiaoyiNeural` | `TTS_EDGE_VOICE`, `TTS_RATE`, `TTS_PITCH` | 免 Key、自动读系统代理并带退避重试 |
 | `moss` | 本地 CPU `MOSS-TTS-Nano` | 否 (离线) | `default` | `MOSS_MODEL_DIR`, `TTS_PRELOAD_MOSS` | 零费用、绝对隐私的最终离线兜底；主后端非 `moss` 时默认懒加载 |
 
+- **选型建议**：
+  - **最佳自然度与最低首包延迟**：优先 `doubao3`（实测首包 ~0.5s 流式）或 `deepseek`（实测首包 ~1.1s 流式）；
+  - **零成本免配置体验**：`edge`（免 Key，开箱可用）或 `mimo`（限时免费，支持风格描述）；
+  - **纯本地离线 / 绝对隐私**：设 `TTS_PROVIDER=moss`（零费用、不联网，需提前下载 `MOSS-TTS-Nano`）。
 - **默认回退链 (`TTS_FALLBACK_ORDER`)**：`doubao3,deepseek,mimo,doubao,edge,moss`（按流式首包延迟与可用性排序：`doubao3` 最快流式 → `deepseek` 次之流式 → `mimo` 免费/风格化 → `doubao` 2.0 特色音色 → `edge` 免 Key 兜底 → `moss` 离线保底）。
 - **密钥隔离原则**：所有 API Key 仅读取自环境变量或本地 `.env`；`POST /v1/tts/config` 与 `models/config/runtime_config.json` **仅保存后端名、音色、语速、升调、分句与缓存开关等非敏感字段**，绝不落盘或回显任何密钥。
 - **缓存与分句**：默认开启 `TTS_CACHE_ENABLED=true`（`models/tts_cache/`，上限 `50MB / 300 条` LRU）与 `TTS_SENTENCE_SPLIT=true`（单句上限 `TTS_MAX_SENTENCE_CHARS=80`）；同一句重复播报直接命中缓存免计费秒播。
@@ -308,5 +330,5 @@ python mcp_server.py
 | **语音识别 & VAD** | SenseVoiceSmall & FSMN-VAD | 阿里巴巴达摩院 / FunASR | [Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0) | [FunASR ModelScope](https://modelscope.cn/models/iic/SenseVoiceSmall) |
 | **语音合成** | MOSS-TTS-Nano | 复旦大学自然语言处理实验室 (OpenMOSS) | [MOSS-TTS 社区开源许可 / Apache 2.0](https://github.com/OpenMOSS/MOSS-TTS-Nano) | [OpenMOSS GitHub](https://github.com/OpenMOSS/MOSS-TTS-Nano) |
 
-使用者需保证遵守上述模型各自的许可限制。若自行启用云端 TTS 后端（火山豆包 / DeepSeek / 小米 MiMo / 微软 Edge），均遵循 BYOK（自备 Key）原则，调用费用、隐私与合规须遵守对应平台的服务协议。因超出许可范围使用或二次商用模型所产生的法律风险，由使用者自行承担。
+使用者需保证遵守上述模型各自的许可限制。使用云端 TTS 后端（火山豆包 / DeepSeek / 小米 MiMo / 微软 Edge）均遵循 BYOK（自备 Key）原则，调用费用、隐私与合规须遵守对应平台的服务协议。因超出许可范围使用或二次商用模型所产生的法律风险，由使用者自行承担。
 
