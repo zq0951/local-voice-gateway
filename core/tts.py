@@ -567,19 +567,24 @@ def synthesize_to_wav_bytes(
     return b""
 
 
-def synthesize_and_enqueue(
+def _calc_pcm_duration_ms(num_bytes: int) -> int:
+    bytes_per_sec = max(1, int(HW_SAMPLE_RATE) * int(PLAYBACK_CHANNELS) * 2)
+    return int(round((max(0, int(num_bytes)) / bytes_per_sec) * 1000.0))
+
+
+def _synthesize_and_enqueue_with_duration(
     text: str,
     check_task_valid=None,
     provider: Optional[str] = None,
     voice: Optional[str] = None,
-) -> bool:
-    """合成语音并推入音箱播放队列：支持磁盘缓存秒出、流式边收边播与自动回退。"""
+) -> tuple[bool, int]:
+    """合成语音并推入音箱播放队列，返回 (success, duration_ms)。"""
     clean_text = filter_symbols(text)
     if not clean_text:
-        return False
+        return False, 0
 
     if check_task_valid and not check_task_valid():
-        return False
+        return False, 0
 
     # 兼容直接被 mock 的场景
     if _is_mock_moss() and not provider:
@@ -591,18 +596,18 @@ def synthesize_and_enqueue(
             check_task_valid=check_task_valid,
         )
         if not synth:
-            return False
+            return False, 0
         pcm_data, _, _, _ = synth
         if check_task_valid and not check_task_valid():
-            return False
+            return False, 0
         GLOBAL_AUDIO_QUEUE.put(pcm_data)
-        return True
+        return True, _calc_pcm_duration_ms(len(pcm_data))
 
     try:
         chain = _resolve_execution_chain(provider)
     except TtsUnavailable as exc:
         logger.warning(f"⚠️ [TTS 路由]: {exc}")
-        return False
+        return False, 0
 
     cache_enabled = bool(getattr(config, "TTS_CACHE_ENABLED", True))
 
@@ -619,10 +624,10 @@ def synthesize_and_enqueue(
                 hw_pcm = _wav_bytes_to_hw_pcm(cached)
                 if hw_pcm:
                     if check_task_valid and not check_task_valid():
-                        return False
+                        return False, 0
                     logger.info(f"⚡ [TTS 缓存秒播]: provider={prov.id}, chars={len(clean_text)}")
                     GLOBAL_AUDIO_QUEUE.put(hw_pcm)
-                    return True
+                    return True, _calc_pcm_duration_ms(len(hw_pcm))
             break  # 仅首选可用后端未命中时才去合成，防止拿旧备用后端缓存冒充当前音色
 
     # 2. 缓存未命中：逐后端尝试合成（支持流式 PCM 直推音箱）
@@ -632,7 +637,7 @@ def synthesize_and_enqueue(
         if not ok:
             continue
         if check_task_valid and not check_task_valid():
-            return False
+            return False, 0
 
         v = _effective_voice_for(prov, voice)
         ckey = make_cache_key(clean_text, prov.id, prov.flavor(v))
@@ -642,6 +647,7 @@ def synthesize_and_enqueue(
         if getattr(prov, "supports_streaming", False):
             pushed_any = False
             raw_pcm_buf = bytearray()
+            total_hw_bytes = 0
             try:
                 src_sr, frame_iter = prov.stream_pcm(clean_text, voice=v, check_valid=check_task_valid)
                 # 首包约 0.35s 立即发声，后续包累积约 0.8s 推一次，兼顾首字延迟与播放平滑
@@ -652,7 +658,7 @@ def synthesize_and_enqueue(
                 for chunk in frame_iter:
                     if check_task_valid and not check_task_valid():
                         logger.info("🚫 [TTS 流式取消]: 已被抢占打断")
-                        return False
+                        return False, 0
                     if not chunk:
                         continue
                     raw_pcm_buf.extend(chunk)
@@ -664,6 +670,7 @@ def synthesize_and_enqueue(
                             hw_pcm = _pcm16_resample_to_hw(bytes(batch[:even_len]), src_sr, 1)
                             if hw_pcm:
                                 GLOBAL_AUDIO_QUEUE.put(hw_pcm)
+                                total_hw_bytes += len(hw_pcm)
                                 if not pushed_any:
                                     logger.info(
                                         f"⚡ [流式首包起播]: provider={prov.id}, 首字延迟={time.monotonic() - t0:.2f}s"
@@ -672,7 +679,7 @@ def synthesize_and_enqueue(
                             del batch[:even_len]
 
                 if check_task_valid and not check_task_valid():
-                    return False
+                    return False, 0
 
                 if batch:
                     even_len = len(batch) - (len(batch) % 2)
@@ -680,6 +687,7 @@ def synthesize_and_enqueue(
                         hw_pcm = _pcm16_resample_to_hw(bytes(batch[:even_len]), src_sr, 1)
                         if hw_pcm:
                             GLOBAL_AUDIO_QUEUE.put(hw_pcm)
+                            total_hw_bytes += len(hw_pcm)
                             pushed_any = True
 
                 if pushed_any:
@@ -687,12 +695,12 @@ def synthesize_and_enqueue(
                         wav_full = pcm_to_wav_bytes(bytes(raw_pcm_buf), sample_rate=src_sr, channels=1)
                         put_cached_wav(ckey, wav_full)
                     logger.info(f"✅ [TTS 流式完成]: provider={prov.id}, 总耗时={time.monotonic() - t0:.2f}s")
-                    return True
+                    return True, _calc_pcm_duration_ms(total_hw_bytes)
                 raise TtsUnavailable("empty_audio", f"{prov.id} 流式未产出音频")
             except Exception as exc:
                 if pushed_any:
                     logger.warning(f"⚠️ [TTS 流式中途异常]: {exc}")
-                    return True
+                    return True, _calc_pcm_duration_ms(total_hw_bytes)
                 logger.warning(f"⚠️ [TTS 流式回退]: {prov.id} 失败 ({exc})，尝试下一后端")
                 continue
 
@@ -702,7 +710,7 @@ def synthesize_and_enqueue(
             if not is_valid_wav_bytes(wav_bytes):
                 raise TtsUnavailable("empty_audio", f"{prov.id} 返回无效 WAV")
             if check_task_valid and not check_task_valid():
-                return False
+                return False, 0
             if cache_enabled:
                 put_cached_wav(ckey, wav_bytes)
             hw_pcm = _wav_bytes_to_hw_pcm(wav_bytes)
@@ -710,7 +718,7 @@ def synthesize_and_enqueue(
                 raise TtsUnavailable("decode_failed", f"{prov.id} WAV 转 PCM 为空")
             GLOBAL_AUDIO_QUEUE.put(hw_pcm)
             logger.info(f"✅ [TTS 合成入队]: provider={prov.id}, 耗时={time.monotonic() - t0:.2f}s")
-            return True
+            return True, _calc_pcm_duration_ms(len(hw_pcm))
         except TtsUnavailable as exc:
             logger.warning(f"⚠️ [TTS 回退]: {prov.id} 失败 ({exc.code}: {exc})，尝试下一后端")
             continue
@@ -718,7 +726,23 @@ def synthesize_and_enqueue(
             logger.warning(f"⚠️ [TTS 回退]: {prov.id} 异常 ({exc})，尝试下一后端")
             continue
 
-    return False
+    return False, 0
+
+
+def synthesize_and_enqueue(
+    text: str,
+    check_task_valid=None,
+    provider: Optional[str] = None,
+    voice: Optional[str] = None,
+) -> bool:
+    """合成语音并推入音箱播放队列：支持磁盘缓存秒出、流式边收边播与自动回退。"""
+    success, _ = _synthesize_and_enqueue_with_duration(
+        text,
+        check_task_valid=check_task_valid,
+        provider=provider,
+        voice=voice,
+    )
+    return success
 
 
 # ==============================================================================
@@ -778,8 +802,12 @@ def _tts_worker_loop():
             _notify_event({"event": "tts_generating", "text": text, "task_id": task_id})
 
             _is_synthesizing = True
+            duration_ms = 0
             try:
-                success = synthesize_and_enqueue(text, check_task_valid=lambda: task_gen == _queue_generation)
+                success, duration_ms = _synthesize_and_enqueue_with_duration(
+                    text,
+                    check_task_valid=lambda: task_gen == _queue_generation,
+                )
             finally:
                 _is_synthesizing = False
 
@@ -787,7 +815,10 @@ def _tts_worker_loop():
                 is_stale = task_gen != _queue_generation
 
             if success and not is_stale:
-                _notify_event({"event": "tts_playing", "text": text, "task_id": task_id})
+                payload = {"event": "tts_playing", "text": text, "task_id": task_id}
+                if duration_ms > 0:
+                    payload["duration_ms"] = duration_ms
+                _notify_event(payload)
             else:
                 if is_stale:
                     logger.info(f"🚫 [TTS 任务已丢弃]: 任务 #{task_id} 已被后续请求抢占打断")
