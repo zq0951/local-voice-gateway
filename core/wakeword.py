@@ -70,6 +70,15 @@ class WakeWordDetector:
         if self._load_failed:
             return False
 
+        import config as _cfg
+        latest_cfg = getattr(_cfg, "WAKE_WORD_MODEL", "")
+        if not self.model_names and latest_cfg:
+            self.model_names = [w.strip() for w in str(latest_cfg).split(",") if w.strip()]
+        elif latest_cfg and not self._is_loaded:
+            latest_list = [w.strip() for w in str(latest_cfg).split(",") if w.strip()]
+            if latest_list and self.model_names == [w.strip() for w in str(WAKE_WORD_MODEL).split(",") if w.strip()] and latest_list != self.model_names:
+                self.model_names = latest_list
+
         try:
             import openwakeword
             from openwakeword.model import Model

@@ -99,6 +99,21 @@ class TestTextCleaningAndSplit(unittest.TestCase):
         self.assertGreaterEqual(len(parts), 3)
         self.assertTrue(all(len(p) <= 40 for p in parts))
 
+    def test_filter_symbols_preserves_hyphens_and_paths_without_math_words(self):
+        cleaned = filter_symbols("检查 in-memory 与 re-enrollment，接口 /v1/system/status，目录 E:\\dsh，**重点**。")
+        self.assertNotIn("减", cleaned)
+        self.assertNotIn("除", cleaned)
+        self.assertNotIn("乘", cleaned)
+        self.assertIn("in memory", cleaned)
+        self.assertIn("re enrollment", cleaned)
+        self.assertIn("v1 system status", cleaned)
+        self.assertIn("E dsh", cleaned)
+        self.assertIn("重点", cleaned)
+
+        self.assertIn("3加5等于8", filter_symbols("3+5=8"))
+        self.assertIn("10减2", filter_symbols("10-2"))
+        self.assertIn("6除以3", filter_symbols("6/3"))
+
 
 class TestTtsProviders(unittest.TestCase):
     def test_registry_and_no_secret_in_flavor(self):
@@ -152,6 +167,12 @@ class TestTtsProviders(unittest.TestCase):
             self.assertIn("aresample=24000", af_val)
             self.assertIn("asetrate=24000*1.1500", af_val)
             self.assertIn("atempo=", af_val)
+
+            # 验证 pitch_pct=0 时不附加 -af 参数（原声直出）
+            out_zero = ffmpeg_mp3_to_wav_bytes(b"fake_mp3", sample_rate=24000, pitch_pct=0)
+            self.assertEqual(out_zero, sample_wav)
+            cmd_zero = mock_run.call_args.args[0]
+            self.assertNotIn("-af", cmd_zero)
 
     def test_doubao3_jsonl_stream_and_voice_guard(self):
         d3 = get_provider("doubao3")
@@ -331,6 +352,7 @@ class TestTtsOrchestrationAndRoutes(unittest.TestCase):
             self.assertGreaterEqual(len(resp.json()["providers"]), 5)
 
             orig_p = config.TTS_PROVIDER
+            orig_dp = config.TTS_DOUBAO_PITCH
             try:
                 upd = self.client.post("/v1/tts/config", json={
                     "provider": "edge",
@@ -343,6 +365,7 @@ class TestTtsOrchestrationAndRoutes(unittest.TestCase):
                 mock_save.assert_called_once()
             finally:
                 config.TTS_PROVIDER = orig_p
+                config.TTS_DOUBAO_PITCH = orig_dp
 
             clr = self.client.post("/v1/tts/cache/clear")
             self.assertEqual(clr.status_code, 200)

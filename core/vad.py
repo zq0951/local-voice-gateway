@@ -12,26 +12,80 @@ from config import (
     CHUNK_DURATION_MS
 )
 from utils.audio import calc_rms
+from core.audio_device import AudioDeviceManager
+from core.audio_processor import MicAudioProcessor, SileroVADStream
 from core.playback import get_is_playing
 
 logger = logging.getLogger("LocalVoiceGateway")
 
 _global_noise_floor = 0.0
 _global_calibrated_threshold = 0.0
+_active_input_device = {"index": None, "name": "default", "host_api": "", "keyword": ""}
+_last_logged_input_device = None
 is_enrolling_event = __import__('threading').Event()
+
+
+def get_active_input_device_info() -> dict:
+    """返回当前生效的输入设备信息副本。"""
+    return dict(_active_input_device)
+
+
+def set_active_input_device_info(index, name: str, host_api: str, keyword: str = "", log_change: bool = True):
+    """更新并按需记录当前生效的输入设备信息。"""
+    global _active_input_device, _last_logged_input_device
+    _active_input_device = {
+        "index": index,
+        "name": str(name or "default"),
+        "host_api": str(host_api or ""),
+        "keyword": str(keyword or ""),
+    }
+    marker = (index, _active_input_device["name"], _active_input_device["host_api"])
+    if log_change and marker != _last_logged_input_device:
+        _last_logged_input_device = marker
+        idx_str = f"#{index}" if index is not None else "default"
+        kw_str = f", keyword='{keyword}'" if keyword else ""
+        logger.info(
+            f"🎙️ [输入设备锁定]: {idx_str} {_active_input_device['name']} ({_active_input_device['host_api']}{kw_str})"
+        )
+
 
 class PyAudioStreamReader:
     """跨平台麦克风流读取器 (统一包装为与 subprocess.Popen 兼容的对象)"""
     def __init__(self, sample_rate, channels, chunk_size):
         import pyaudio
         self.p = pyaudio.PyAudio()
-        self.stream = self.p.open(
-            format=pyaudio.paInt16,
-            channels=channels,
-            rate=sample_rate,
-            input=True,
-            frames_per_buffer=chunk_size
+        keyword = str(getattr(config, "CAPTURE_DEVICE_KEYWORD", "") or "").strip()
+        dev_idx, dev_name, host_api = AudioDeviceManager.resolve_pyaudio_input_device(
+            self.p, keyword=keyword, sample_rate=sample_rate, channels=channels
         )
+        open_kwargs = {
+            "format": pyaudio.paInt16,
+            "channels": channels,
+            "rate": sample_rate,
+            "input": True,
+            "frames_per_buffer": chunk_size,
+        }
+        if dev_idx is not None:
+            open_kwargs["input_device_index"] = dev_idx
+        try:
+            self.stream = self.p.open(**open_kwargs)
+        except Exception as e:
+            if dev_idx is None:
+                raise
+            logger.warning(f"⚠️ 打开指定输入设备 #{dev_idx} '{dev_name}' 失败 ({e})，自动回退系统默认设备重试")
+            open_kwargs.pop("input_device_index", None)
+            dev_idx = None
+            try:
+                d_info = self.p.get_default_input_device_info()
+                dev_name = str(d_info.get("name", "default"))
+                host_api = str(self.p.get_host_api_info_by_index(int(d_info.get("hostApi", 0))).get("name", "unknown"))
+            except Exception:
+                dev_name = "default"
+                host_api = "unknown"
+            self.stream = self.p.open(**open_kwargs)
+
+        set_active_input_device_info(dev_idx, dev_name, host_api, keyword=keyword, log_change=True)
+        self.processor = MicAudioProcessor(sample_rate=sample_rate)
         self.closed = False
 
     class _StdoutWrapper:
@@ -44,11 +98,8 @@ class PyAudioStreamReader:
             try:
                 frames = max(1, n // (2 * CHANNELS))
                 raw = self.parent.stream.read(frames, exception_on_overflow=False)
-                gain = float(getattr(config, "MIC_INPUT_GAIN", 1.0))
-                if raw and abs(gain - 1.0) > 1e-3:
-                    import numpy as np
-                    arr = np.frombuffer(raw, dtype=np.int16).astype(np.float32) * gain
-                    raw = np.clip(arr, -32768.0, 32767.0).astype(np.int16).tobytes()
+                if raw:
+                    raw = self.parent.processor.process_pcm(raw)
                 return raw
             except Exception as e:
                 logger.debug(f"PyAudio 读取音频流异常: {e}")
@@ -136,12 +187,19 @@ def record_audio_until_silence(output_filename="temp_recorded.wav", allow_enroll
     record_start = None
     wait_start = None
     bytes_per_chunk = CHUNK_SIZE * SAMPLE_WIDTH
-    
+    energy_threshold = float(getattr(config, "ENERGY_THRESHOLD", ENERGY_THRESHOLD))
+    min_energy_threshold = float(getattr(config, "MIN_ENERGY_THRESHOLD", MIN_ENERGY_THRESHOLD))
+    vad_multiplier = float(getattr(config, "VAD_MULTIPLIER", VAD_MULTIPLIER))
+    silence_timeout = float(getattr(config, "SILENCE_TIMEOUT", SILENCE_TIMEOUT))
+    max_record_seconds = float(getattr(config, "MAX_RECORD_SECONDS", MAX_RECORD_SECONDS))
+    pre_speech_buffer = int(getattr(config, "PRE_SPEECH_BUFFER", PRE_SPEECH_BUFFER))
+    vad_stream = SileroVADStream(sample_rate=SAMPLE_RATE)
+
     global _global_noise_floor, _global_calibrated_threshold
-    
+
     noise_floor = _global_noise_floor
     alpha = 0.05
-    calibrated_threshold = _global_calibrated_threshold if _global_calibrated_threshold > 0 else ENERGY_THRESHOLD
+    calibrated_threshold = _global_calibrated_threshold if _global_calibrated_threshold > 0 else energy_threshold
 
     try:
         while True:
@@ -168,48 +226,84 @@ def record_audio_until_silence(output_filename="temp_recorded.wav", allow_enroll
             if not data or len(data) < bytes_per_chunk:
                 break
             rms = calc_rms(data, SAMPLE_WIDTH)
-            
-            current_multiplier = VAD_MULTIPLIER
-            if get_is_playing():
-                current_multiplier = VAD_MULTIPLIER * 2.5 # 播报时抑制回声
-            
-            if not is_speaking:
-                if noise_floor == 0:
-                    noise_floor = rms
-                else:
-                    noise_floor = (1 - alpha) * noise_floor + alpha * rms
-                
-                calibrated_threshold = max(MIN_ENERGY_THRESHOLD, noise_floor * current_multiplier)
-                
-                pre_buffer.append(data)
-                if len(pre_buffer) > PRE_SPEECH_BUFFER:
-                    pre_buffer.pop(0)
-                
-                if rms > calibrated_threshold and rms > MIN_ENERGY_THRESHOLD:
-                    if config.AUDIO_DUPLEX_MODE == "half" and get_is_playing():
-                        continue
+            vad_prob = vad_stream.process_pcm(data)
+            playing = get_is_playing()
 
-                    is_speaking = True
-                    trigger_rms = rms
-                    record_start = time.time()
-                    silence_start = None
-                    frames.extend(pre_buffer)
-                    pre_buffer = []
-                    logger.info(f"🎤 [VAD] 检测到人声 (RMS={int(rms)} > 阈值={int(calibrated_threshold)})，开始录制!")
-            else:
-                frames.append(data)
-                if rms < (calibrated_threshold * 0.8):
-                    if silence_start is None:
-                        silence_start = time.time()
-                    elif time.time() - silence_start > SILENCE_TIMEOUT:
-                        logger.info(f"🛑 [VAD] 静默持续 {SILENCE_TIMEOUT}s，录音结束 (共 {len(frames)} 帧)")
-                        break
+            if vad_prob is not None:
+                base_prob_th = float(getattr(config, "SILERO_VAD_THRESHOLD", 0.45))
+                prob_th = min(0.85, base_prob_th + 0.25) if playing else base_prob_th
+                min_rms = max(120.0, min_energy_threshold * 0.4)
+
+                if not is_speaking:
+                    pre_buffer.append(data)
+                    if len(pre_buffer) > pre_speech_buffer:
+                        pre_buffer.pop(0)
+
+                    if vad_prob >= prob_th and rms >= min_rms:
+                        if config.AUDIO_DUPLEX_MODE == "half" and playing:
+                            continue
+
+                        is_speaking = True
+                        trigger_rms = rms
+                        record_start = time.time()
+                        silence_start = None
+                        frames.extend(pre_buffer)
+                        pre_buffer = []
+                        logger.info(f"🎤 [Silero-VAD] 检测到人声 (prob={vad_prob:.2f}>={prob_th:.2f}, RMS={int(rms)})，开始录制!")
                 else:
-                    silence_start = None
-                
-                if time.time() - record_start > MAX_RECORD_SECONDS:
-                    logger.info(f"⏰ [VAD] 达到最大录音时长 {MAX_RECORD_SECONDS}s，强制截断")
-                    break
+                    frames.append(data)
+                    if vad_prob < (prob_th * 0.65):
+                        if silence_start is None:
+                            silence_start = time.time()
+                        elif time.time() - silence_start > silence_timeout:
+                            logger.info(f"🛑 [Silero-VAD] 静默持续 {silence_timeout}s，录音结束 (共 {len(frames)} 帧)")
+                            break
+                    else:
+                        silence_start = None
+
+                    if time.time() - record_start > max_record_seconds:
+                        logger.info(f"⏰ [Silero-VAD] 达到最大录音时长 {max_record_seconds}s，强制截断")
+                        break
+            else:
+                current_multiplier = vad_multiplier * 2.5 if playing else vad_multiplier
+
+                if not is_speaking:
+                    if noise_floor == 0:
+                        noise_floor = rms
+                    else:
+                        noise_floor = (1 - alpha) * noise_floor + alpha * rms
+
+                    calibrated_threshold = max(min_energy_threshold, noise_floor * current_multiplier)
+
+                    pre_buffer.append(data)
+                    if len(pre_buffer) > pre_speech_buffer:
+                        pre_buffer.pop(0)
+
+                    if rms > calibrated_threshold and rms > min_energy_threshold:
+                        if config.AUDIO_DUPLEX_MODE == "half" and playing:
+                            continue
+
+                        is_speaking = True
+                        trigger_rms = rms
+                        record_start = time.time()
+                        silence_start = None
+                        frames.extend(pre_buffer)
+                        pre_buffer = []
+                        logger.info(f"🎤 [VAD] 检测到人声 (RMS={int(rms)} > 阈值={int(calibrated_threshold)})，开始录制!")
+                else:
+                    frames.append(data)
+                    if rms < (calibrated_threshold * 0.8):
+                        if silence_start is None:
+                            silence_start = time.time()
+                        elif time.time() - silence_start > silence_timeout:
+                            logger.info(f"🛑 [VAD] 静默持续 {silence_timeout}s，录音结束 (共 {len(frames)} 帧)")
+                            break
+                    else:
+                        silence_start = None
+
+                    if time.time() - record_start > max_record_seconds:
+                        logger.info(f"⏰ [VAD] 达到最大录音时长 {max_record_seconds}s，强制截断")
+                        break
     finally:
         _global_noise_floor = noise_floor
         _global_calibrated_threshold = calibrated_threshold

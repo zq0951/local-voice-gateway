@@ -27,7 +27,8 @@
    - 同时向下兼容 WebSocket 远程识别（支持将 ASR 跑在独立 Docker 或远端 GPU 算力机上）；
    - **6 后端插件化语音合成 (`core/tts_providers/`)**：**推荐在 `.env` 中使用 `TTS_PROVIDER=auto`（或指定云端后端）启用 `doubao3` / `deepseek` / `mimo` / `doubao` / 免 Key `edge`** 以获得最佳效果与流式低延迟，云端为主时本地 MOSS 自动**懒加载**不占内存；同时也支持设为 `TTS_PROVIDER=moss` 锁定纯本地离线 `MOSS-TTS-Nano`（零费用/绝不外连）或作为断网兜底；
    - **原子磁盘 WAV 缓存 (`models/tts_cache/`)**：按 `sha1(text + provider + flavor)` 落盘（Key 绝不进键），`.part` 临时文件 + RIFF 头完整性校验 + Windows 占用重试原子换名，默认上限 `50MB / 300 条` LRU 淘汰；
-   - **Markdown 清洗 + 按句滴灌 + 流式无缝续播**：代码块自动替换为「代码略」、剔除图片/链接 URL/块级公式，长回复按句末标点与 80 字上限切句入队；支持 `doubao3` / `deepseek` 原生 24 kHz PCM 真·流式边收边播。
+   - **Markdown 清洗 + 按句滴灌 + 流式无缝续播**：代码块自动替换为「代码略」、剔除图片/链接 URL/块级公式，算术运算符仅在数字算式上下文口语化（避免英文连字符与路径被念成「减/除」），长回复按句末标点与 80 字上限切句入队；支持 `doubao3` / `deepseek` 原生 24 kHz PCM 真·流式边收边播。
+   - **跨平台输入锁定与前端预处理**：Windows 支持通过 `CAPTURE_DEVICE_KEYWORD` 按 Host API 稳定性优先级（`MME > DirectSound > WASAPI`）锁定指定麦克风并自动回退默认，配合 ~85Hz 高通滤波与软限幅 AGC（`MIC_AGC_*`）及 Silero VAD 减少底噪误触与近场削波。
 5. **标准接口与 Agent / MCP 原生兼容**：
    - 提供 `/v1/audio/speak` 主动播报接口、`/v1/system/mode` 动态切模接口，以及 `/v1/events` 实时事件流，可秒级包装为 MCP Server 或 DSH 插件。
 
@@ -173,7 +174,7 @@ docker compose down
 | `doubao3` | 火山豆包语音 3.0 (`voice.cn-beijing.volces.com` HTTP JSONL) | 是 (PCM) | `multi_female_tuanzi_v3_uranus_bigtts` | `DOUBAO_API_KEY`, `TTS_DOUBAO3_VOICE`, `TTS_DOUBAO3_SPEED`, `TTS_DOUBAO3_PITCH`, `TTS_DOUBAO3_FAST` | 实测首包约 `0.5s`，仅支持 3.0 音色（如 `multi_*_v3_uranus_bigtts`）；`TTS_DOUBAO3_FAST=true` 时设 `fidelity_boost=false` 优先低延迟 |
 | `deepseek` | DeepSeek 官方 `/v1/tools/tts` | 是 (PCM) | `stella` | `DEEPSEEK_API_KEY`, `DEEPSEEK_TTS_BASE_URL`, `TTS_DEEPSEEK_VOICE` | 实测首包约 `1.1s`，支持 `stella`（女声）/ `tide`（男声） |
 | `mimo` | 小米 `mimo-v2.5-tts` (`/v1/chat/completions`) | 否 (WAV) | `冰糖` | `MIMO_API_KEY`, `TTS_MIMO_MODEL`, `TTS_MIMO_VOICE`, `TTS_MIMO_STYLE` | 内置 8 款音色，也支持 `mimo-v2.5-tts-voicedesign` 自然语言描述造音色 |
-| `doubao` | 火山豆包 2.0 (`openspeech.bytedance.com` SSE) | 否 (MP3→WAV) | `zh_female_peiqi_uranus_bigtts` | `DOUBAO_API_KEY`, `TTS_DOUBAO_RESOURCE_ID`, `TTS_DOUBAO_SPEAKER`, `TTS_DOUBAO_PITCH` | 2.0 专用；支持 `ffmpeg` 保时长本地升调（默认 `+15%`） |
+| `doubao` | 火山豆包 2.0 (`openspeech.bytedance.com` SSE) | 否 (MP3→WAV) | `zh_female_peiqi_uranus_bigtts` | `DOUBAO_API_KEY`, `TTS_DOUBAO_RESOURCE_ID`, `TTS_DOUBAO_SPEAKER`, `TTS_DOUBAO_PITCH` | 2.0 专用；支持可选 `ffmpeg` 保时长本地变调（默认 `0` 关闭） |
 | `edge` | 微软 Edge TTS (`edge-tts>=7.3.1,<8`) | 否 (MP3→WAV) | `zh-CN-XiaoyiNeural` | `TTS_EDGE_VOICE`, `TTS_RATE`, `TTS_PITCH` | 免 Key、自动读系统代理并带退避重试 |
 | `moss` | 本地 CPU `MOSS-TTS-Nano` | 否 (离线) | `default` | `MOSS_MODEL_DIR`, `TTS_PRELOAD_MOSS` | 零费用、绝对隐私的最终离线兜底；主后端非 `moss` 时默认懒加载 |
 
@@ -197,7 +198,8 @@ Local Voice Gateway 遵循开箱即用的 REST + WebSocket 标准契约。外部
 
 | 端点 (Endpoint) | 方法 | 请求体 (Payload) | 返回示例 (Response) | 说明 |
 |---|---|---|---|---|
-| `/v1/system/status` | `GET` | 无 | `{"status":"running","trigger_mode":"hybrid","audio_duplex_mode":"half","auto_speak":true,"tts_ready":true,"tts_provider":"auto","tts_voice":"","tts_available_providers":["doubao3","deepseek","mimo","doubao","edge","moss"],"tts_cache_enabled":true,"registered_speakers":["peter"]}` | 获取网关运行状态、模式、双工配置、TTS 就绪态与已注册声纹 |
+| `/v1/system/status` | `GET` | 无 | `{"status":"running","trigger_mode":"hybrid","audio_duplex_mode":"half","auto_speak":true,"tts_ready":true,"tts_provider":"auto","tts_voice":"","tts_available_providers":["doubao3","deepseek","mimo","doubao","edge","moss"],"tts_cache_enabled":true,"registered_speakers":["peter"],"input_device":{"index":1,"name":"...","host_api":"MME","keyword":"M1A"},"mic_config":{...}}` | 获取网关运行状态、模式、双工配置、TTS 就绪态、已注册声纹、当前锁定输入设备 (`input_device`) 与增益/AGC 配置 (`mic_config`) |
+| `/v1/system/audio_devices` | `GET` | 无 | `{"status":"ok","active_input":{...},"capture_devices":[...]}` | 查询当前锁定的输入设备及系统可用录音设备列表 |
 | `/v1/system/mode` | `POST` | `{"mode": "hybrid"}` | `{"status":"ok","current_mode":"hybrid"}` | 动态切换触发模式 (`wake_word` / `voiceprint_passive` / `hybrid`) |
 | `/v1/system/autospeak` | `POST` | `{"enabled": true}` | `{"status":"ok","auto_speak":true}` | 动态切换回复自动朗读开关 (闭嘴开关联动) |
 | `/v1/system/wakeword` | `GET` | 无 | `{"current_model":"hey_jarvis","threshold":0.5,"available_models":["hey_jarvis","alexa"]}` | 查询当前唤醒词模型及可用模型列表 |
@@ -218,7 +220,7 @@ Local Voice Gateway 遵循开箱即用的 REST + WebSocket 标准契约。外部
 | 端点 (Endpoint) | 方法 | 请求体 (Payload) | 返回示例 (Response) | 说明 |
 |---|---|---|---|---|
 | `/v1/tts/providers` | `GET` | 无 | `{"status":"ok","current_provider":"auto","current_voice":"","cache":{"files":1,"bytes":36524},"providers":[...]}` | 列出全部 6 个已注册 TTS 后端、可用状态、音色目录与缓存统计 |
-| `/v1/tts/config` | `POST` | `{"provider":"auto","voice":"","rate":0,"pitch":0,"doubao_pitch":15,"mimo_model":"mimo-v2.5-tts","mimo_style":"","sentence_split":true,"cache_enabled":true}` | `{"status":"ok","tts_provider":"auto",...}` | 热切换 TTS 后端与非敏感参数并持久化（**严禁传入或落盘 API Key**） |
+| `/v1/tts/config` | `POST` | `{"provider":"auto","voice":"","rate":0,"pitch":0,"doubao_pitch":0,"mimo_model":"mimo-v2.5-tts","mimo_style":"","sentence_split":true,"cache_enabled":true}` | `{"status":"ok","tts_provider":"auto",...}` | 热切换 TTS 后端与非敏感参数并持久化（**严禁传入或落盘 API Key**） |
 | `/v1/tts/cache/clear` | `POST` | 无 | `{"status":"ok","removed":12}` | 清空 `models/tts_cache/` 下的本地音频缓存 |
 
 ### 3. 声纹识别与向导式录入 REST API
@@ -227,9 +229,9 @@ Local Voice Gateway 遵循开箱即用的 REST + WebSocket 标准契约。外部
 |---|---|---|---|---|
 | `/v1/voiceprint/profiles` | `GET` | 无 | `{"status":"ok","profiles":[{"name":"peter","sample_count":5}]}` | 列出声纹库中已录入的所有说话人信息 |
 | `/v1/voiceprint/{name}` | `DELETE` | 无 | `{"status":"ok","deleted":"peter"}` | 删除指定说话人并热重载声纹特征库 |
-| `/v1/voiceprint/enroll/start` | `POST` | `{"name": "peter", "steps": 5}` | `{"status":"ok","session":{"session_id":"s1","total_steps":5,...}}` | 开启多步短语引导录入会话，通知后台挂起麦克风占用 |
-| `/v1/voiceprint/enroll/record_step` | `POST` | `{"session_id": "s1"}` | `{"status":"ok","success":true,"current_step":1,...}` | 执行单步短语麦克风录制，提取特征并推进引导步骤 |
-| `/v1/voiceprint/enroll/finish` | `POST` | `{"session_id": "s1"}` | `{"status":"ok","saved_samples":5}` | 完成向导，执行离群特征剔除，持久化并热重载声纹库 |
+| `/v1/voiceprint/enroll/start` | `POST` | `{"name": "peter", "steps": 5}` | `{"status":"ok","session":{"session_id":"s1","total_steps":5,...}}` | 开启多步短语引导录入会话（内置 8 句日常口语/指令引导词，默认取前 5 句），通知后台挂起麦克风占用 |
+| `/v1/voiceprint/enroll/record_step` | `POST` | `{"session_id": "s1"}` | `{"status":"ok","success":true,"current_step":1,"duration_sec":5.4,...}` | 执行单步短语麦克风录制（含 `< 1.0s` 最短时长守卫与削波告警 `quality_warning`），提取特征并推进步骤 |
+| `/v1/voiceprint/enroll/finish` | `POST` | `{"session_id": "s1"}` | `{"status":"ok","saved_samples":5,"backup_dir":"_backup_peter_20261227_174048"}` | 完成向导，执行离群特征剔除，重录前自动备份旧样本至 `_backup_<speaker>_<timestamp>`，持久化并热重载声纹库 |
 | `/v1/voiceprint/enroll/abort` | `POST` | `{"session_id": "s1"}` | `{"status":"ok"}` | 放弃本次录入并安全释放声卡资源 |
 
 ### 4. 实时双向 WebSocket 事件流 (`/v1/events`)

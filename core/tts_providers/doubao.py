@@ -34,7 +34,7 @@ def _clamp_pitch(pitch) -> int:
     try:
         return max(0, min(30, int(pitch)))
     except (TypeError, ValueError):
-        return 15
+        return 0
 
 
 def parse_doubao_sse_mp3(raw_payload: bytes) -> bytes:
@@ -67,7 +67,7 @@ def parse_doubao_sse_mp3(raw_payload: bytes) -> bytes:
 
 class DoubaoTtsProvider(TtsProvider):
     id = "doubao"
-    label = "豆包语音 2.0（seed-tts-2.0，默认佩奇猪 + 本地升调）"
+    label = "豆包语音 2.0（seed-tts-2.0，默认佩奇猪原声，可选本地变调）"
     is_cloud = True
     supports_streaming = False
     default_sample_rate = DOUBAO_SAMPLE_RATE
@@ -80,7 +80,7 @@ class DoubaoTtsProvider(TtsProvider):
         return str(val).strip() or DOUBAO_RESOURCE_ID
 
     def _pitch(self, pitch_override=None) -> int:
-        val = pitch_override if pitch_override is not None else getattr(config, "TTS_DOUBAO_PITCH", 15)
+        val = pitch_override if pitch_override is not None else getattr(config, "TTS_DOUBAO_PITCH", 0)
         return _clamp_pitch(val)
 
     def available(self) -> tuple[bool, str]:

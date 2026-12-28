@@ -25,6 +25,8 @@ from core.stt import LOCAL_STT_ENGINE, init_stt_engine, transcribe_audio
 from core.speaker_verifier import SPEAKER_VERIFIER
 from core.wakeword import WAKEWORD_DETECTOR
 from core.enrollment import VOICEPRINT_MANAGER
+from core.vad import get_active_input_device_info
+from core.audio_device import AudioDeviceManager
 
 logger = logging.getLogger("LocalVoiceGateway")
 
@@ -41,11 +43,13 @@ def save_runtime_config():
             "trigger_mode": config.TRIGGER_MODE,
             "auto_speak": config.AUTO_SPEAK,
             "wake_word_model": config.WAKE_WORD_MODEL,
+            "wake_word_threshold": float(getattr(config, "WAKE_WORD_THRESHOLD", 0.5)),
+            "voiceprint_threshold": float(getattr(config, "VOICEPRINT_THRESHOLD", 0.5)),
             "tts_provider": getattr(config, "TTS_PROVIDER", "moss"),
             "tts_voice": getattr(config, "TTS_VOICE", ""),
             "tts_rate": getattr(config, "TTS_RATE", 0),
             "tts_pitch": getattr(config, "TTS_PITCH", 0),
-            "tts_doubao_pitch": getattr(config, "TTS_DOUBAO_PITCH", 15),
+            "tts_doubao_pitch": getattr(config, "TTS_DOUBAO_PITCH", 0),
             "tts_mimo_model": getattr(config, "TTS_MIMO_MODEL", "mimo-v2.5-tts"),
             "tts_mimo_style": getattr(config, "TTS_MIMO_STYLE", ""),
             "tts_sentence_split": getattr(config, "TTS_SENTENCE_SPLIT", True),
@@ -71,6 +75,12 @@ def load_runtime_config():
                 config.AUTO_SPEAK = data["auto_speak"]
             if "wake_word_model" in data:
                 config.WAKE_WORD_MODEL = data["wake_word_model"]
+            if "wake_word_threshold" in data and data["wake_word_threshold"] is not None:
+                config.WAKE_WORD_THRESHOLD = float(data["wake_word_threshold"])
+                WAKEWORD_DETECTOR.threshold = config.WAKE_WORD_THRESHOLD
+            if "voiceprint_threshold" in data and data["voiceprint_threshold"] is not None:
+                config.VOICEPRINT_THRESHOLD = float(data["voiceprint_threshold"])
+                SPEAKER_VERIFIER.threshold = config.VOICEPRINT_THRESHOLD
             if "tts_provider" in data and str(data["tts_provider"]).strip():
                 config.TTS_PROVIDER = str(data["tts_provider"]).strip().lower()
             if "tts_voice" in data:
@@ -111,7 +121,25 @@ app.add_middleware(
 
 # 活跃 WebSocket 客户端集合，用于广播事件
 connected_clients: Set[WebSocket] = set()
+client_labels: dict[WebSocket, str] = {}
 _main_async_loop: Optional[asyncio.AbstractEventLoop] = None
+
+
+def _identify_ws_client(websocket: WebSocket) -> str:
+    raw = (websocket.query_params.get("client") or "").strip()
+    if raw:
+        return raw[:40]
+    origin = (websocket.headers.get("origin") or "").lower()
+    ua = (websocket.headers.get("user-agent") or "").lower()
+    if "dsh-app" in origin or "deepseek" in ua:
+        return "dsh-desktop"
+    if "electron" in ua:
+        return "electron-client"
+    if "node" in ua or "undici" in ua:
+        return "node-client"
+    if websocket.client:
+        return f"{websocket.client.host}:{websocket.client.port}"
+    return "unknown"
 
 @app.on_event("startup")
 async def _on_fastapi_startup():
@@ -138,6 +166,7 @@ async def broadcast_event(event_data: dict):
     for ws in disconnected:
         if ws in connected_clients:
             connected_clients.remove(ws)
+        client_labels.pop(ws, None)
 
 def sync_broadcast_event(event_data: dict):
     """从普通同步后台线程向全局 WebSocket 客户端安全广播事件"""
@@ -179,7 +208,27 @@ async def get_status():
         "tts_cache_enabled": bool(getattr(config, "TTS_CACHE_ENABLED", True)),
         "stt_ready": bool(LOCAL_STT_ENGINE.is_initialized),
         "stt_device": LOCAL_STT_ENGINE.device,
-        "registered_speakers": list(SPEAKER_VERIFIER.centroids.keys())
+        "registered_speakers": list(SPEAKER_VERIFIER.centroids.keys()),
+        "ws_clients": list(client_labels.values()),
+        "input_device": get_active_input_device_info(),
+        "mic_config": {
+            "input_gain": float(getattr(config, "MIC_INPUT_GAIN", 1.0)),
+            "agc_enabled": bool(getattr(config, "MIC_AGC_ENABLED", True)),
+            "agc_target_rms": float(getattr(config, "MIC_AGC_TARGET_RMS", 2800.0)),
+            "agc_max_gain": float(getattr(config, "MIC_AGC_MAX_GAIN", 8.0)),
+            "agc_noise_gate_rms": float(getattr(config, "MIC_AGC_NOISE_GATE_RMS", 60.0)),
+        },
+    }
+
+
+@app.get("/v1/system/audio_devices")
+async def get_audio_devices():
+    """查询当前锁定的输入设备及系统可用录音设备列表"""
+    capture_devices = await asyncio.to_thread(AudioDeviceManager.get_capture_devices)
+    return {
+        "status": "ok",
+        "active_input": get_active_input_device_info(),
+        "capture_devices": capture_devices,
     }
 
 @app.post("/v1/system/mode")
@@ -564,17 +613,21 @@ async def enroll_abort(session_id: str = Body(..., embed=True)):
 async def websocket_events(websocket: WebSocket):
     """事件流 WebSocket：供外部 Agent (如 DSH 插件) 实时订阅唤醒与识别事件"""
     await websocket.accept()
+    label = _identify_ws_client(websocket)
     connected_clients.add(websocket)
-    logger.info(f"🔌 外部客户端已连接事件流 ({len(connected_clients)} 个客户端在线)")
+    client_labels[websocket] = label
+    logger.info(
+        f"🔌 外部客户端已连接事件流 [{label}] ({len(connected_clients)} 个客户端在线: {', '.join(client_labels.values())})"
+    )
     try:
         while True:
             # 保持长连接并接收客户端控制消息
             msg = await websocket.receive_text()
             if msg == "ping":
                 await websocket.send_text("pong")
-    except WebSocketDisconnect:
-        connected_clients.remove(websocket)
-        logger.info("🔌 外部客户端已断开事件流")
-    except Exception as e:
-        if websocket in connected_clients:
-            connected_clients.remove(websocket)
+    except (WebSocketDisconnect, Exception):
+        pass
+    finally:
+        connected_clients.discard(websocket)
+        client_labels.pop(websocket, None)
+        logger.info(f"🔌 外部客户端已断开事件流 [{label}] (剩余 {len(connected_clients)} 个在线)")

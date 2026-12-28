@@ -438,31 +438,33 @@ def playback_worker(audio_queue: queue.Queue):
                     time.sleep(min(0.03, max(0.005, total_wait_sec - elapsed_sec)))
 
         except (BrokenPipeError, OSError) as e:
+            failed_proc = player_proc
             err_details = ""
-            if player_proc and hasattr(player_proc, "stderr") and player_proc.stderr:
+            if failed_proc and hasattr(failed_proc, "stderr") and failed_proc.stderr:
                 try:
-                    err_details = player_proc.stderr.read().decode("utf-8", errors="ignore").strip()
+                    err_details = failed_proc.stderr.read().decode("utf-8", errors="ignore").strip()
                 except Exception:
                     pass
             logger.error(f"❌ 播放器音频通道异常关闭: {e} {f'(底层报错: {err_details})' if err_details else ''}")
-            _close_player(player_proc)
+            _close_player(failed_proc)
+            with _player_proc_lock:
+                if _current_player_proc is failed_proc:
+                    _current_player_proc = None
             player_proc = None
             stream_start = None
             stream_audio_sec = 0.0
             just_created = False
-            with _player_proc_lock:
-                if _current_player_proc is player_proc:
-                    _current_player_proc = None
         except Exception as e:
+            failed_proc = player_proc
             logger.error(f"❌ 播放器流式写入异常: {e}")
-            _close_player(player_proc)
+            _close_player(failed_proc)
+            with _player_proc_lock:
+                if _current_player_proc is failed_proc:
+                    _current_player_proc = None
             player_proc = None
             stream_start = None
             stream_audio_sec = 0.0
             just_created = False
-            with _player_proc_lock:
-                if _current_player_proc is player_proc:
-                    _current_player_proc = None
 
         audio_queue.task_done()
         if audio_queue.empty():

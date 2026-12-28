@@ -38,6 +38,7 @@ WAKE_WORD_ACTIVE_WINDOW = int(os.getenv("WAKE_WORD_ACTIVE_WINDOW", "25")) # 唤�
 SPEAKER_MODEL_PATH = os.path.join(BASE_DIR, "models/campplus.onnx")
 VOICE_PROFILES_DIR = os.path.join(BASE_DIR, "models/voice_profiles")
 VOICEPRINT_THRESHOLD = float(os.getenv("VOICEPRINT_THRESHOLD", "0.50"))
+ENROLL_STEP_TIMEOUT = float(os.getenv("ENROLL_STEP_TIMEOUT", "20"))
 
 # ==============================================================================
 # 🎙️ 音频采集与播放配置
@@ -51,8 +52,22 @@ CHUNK_SIZE = int(SAMPLE_RATE * CHUNK_DURATION_MS / 1000)
 # 双工模式: "full" (全双工，支持打断) 或 "half" (半双工，播报时麦克风静音)
 AUDIO_DUPLEX_MODE = os.getenv("AUDIO_DUPLEX_MODE", "half")
 
-# 软件麦克风增益倍率 (补偿会议麦克风在 Windows 下原始输入电平偏低的问题，范围 0.5~8.0)
+# 指定录音/播放硬件匹配关键词 (留空则跟随系统默认；Windows 下按 Host API 优先级锁定)
+CAPTURE_DEVICE_KEYWORD = os.getenv(
+    "CAPTURE_DEVICE_KEYWORD",
+    os.getenv("AUDIO_DEVICE_KEYWORD", ""),
+).strip()
+PLAYBACK_DEVICE_KEYWORD = os.getenv("PLAYBACK_DEVICE_KEYWORD", "").strip()
+
+# 软件麦克风增益倍率 (启用 AGC 时作为初始/基准增益，禁用时作为纯线性增益，范围 0.5~8.0)
 MIC_INPUT_GAIN = max(0.5, min(8.0, float(os.getenv("MIC_INPUT_GAIN", "1.0"))))
+
+# 麦克风高通滤波 + 软限幅 AGC (远场小声自动抬升、近场大声平滑压缩不削波)
+MIC_AGC_ENABLED = os.getenv("MIC_AGC_ENABLED", "true").lower() in ("true", "1", "yes")
+MIC_AGC_TARGET_RMS = float(os.getenv("MIC_AGC_TARGET_RMS", "2800.0"))
+MIC_AGC_MIN_GAIN = float(os.getenv("MIC_AGC_MIN_GAIN", "1.0"))
+MIC_AGC_MAX_GAIN = float(os.getenv("MIC_AGC_MAX_GAIN", "8.0"))
+MIC_AGC_NOISE_GATE_RMS = float(os.getenv("MIC_AGC_NOISE_GATE_RMS", "60.0"))
 
 # 硬件播报采样率与声道 (默认 44100Hz 对齐 EMEET M1A 等绝大多数 USB 音箱物理 DAC，通过 torchaudio 高保真重采样)
 HW_SAMPLE_RATE = int(os.getenv("HW_SAMPLE_RATE", "44100"))
@@ -74,7 +89,7 @@ MOSS_CACHE_DIR = os.getenv("MOSS_CACHE_DIR", os.path.join(MOSS_MODEL_DIR, "hf_ca
 # - "deepseek": DeepSeek 官方 /v1/tools/tts (支持真·流式 PCM 下发)
 # - "mimo": 小米 MiMo TTS (限时免费，8款音色 + 自然语言音色设计)
 # - "doubao3": 火山豆包语音 3.0 (HTTP 流式 PCM，首包约 0.5s，仅支持 3.0 音色)
-# - "doubao": 火山豆包 2.0 SSE (支持佩奇猪音色 + ffmpeg 保时长升调)
+# - "doubao": 火山豆包 2.0 SSE (支持佩奇猪等音色，可选 ffmpeg 保时长变调，默认关闭)
 # - "edge": 微软 Edge 在线语音 (免 Key，多音色)
 TTS_PROVIDER = os.getenv("TTS_PROVIDER", "moss").strip().lower() or "moss"
 TTS_FALLBACK_ORDER = [
@@ -108,7 +123,7 @@ TTS_MIMO_STYLE = os.getenv("TTS_MIMO_STYLE", "").strip()
 DOUBAO_API_KEY = os.getenv("DOUBAO_API_KEY", "").strip()
 TTS_DOUBAO_RESOURCE_ID = os.getenv("TTS_DOUBAO_RESOURCE_ID", "seed-tts-2.0").strip()
 TTS_DOUBAO_SPEAKER = os.getenv("TTS_DOUBAO_SPEAKER", "zh_female_peiqi_uranus_bigtts").strip()
-TTS_DOUBAO_PITCH = int(os.getenv("TTS_DOUBAO_PITCH", "15"))
+TTS_DOUBAO_PITCH = int(os.getenv("TTS_DOUBAO_PITCH", "0"))
 
 # 豆包语音 3.0 (HTTP 流式, 仅支持 3.0 音色 multi_*_v3_uranus_bigtts)
 TTS_DOUBAO3_VOICE = os.getenv("TTS_DOUBAO3_VOICE", "multi_female_tuanzi_v3_uranus_bigtts").strip()
@@ -120,7 +135,7 @@ TTS_DOUBAO3_FAST = os.getenv("TTS_DOUBAO3_FAST", "true").lower() in ("true", "1"
 TTS_EDGE_VOICE = os.getenv("TTS_EDGE_VOICE", "zh-CN-XiaoyiNeural").strip()
 
 # ==============================================================================
-# 🎛️ VAD (人声活动检测) 动态阈值配置
+# 🎛️ VAD (人声活动检测) 动态阈值与 Silero 神经 VAD 配置
 # ==============================================================================
 ENERGY_THRESHOLD = int(os.getenv("ENERGY_THRESHOLD", "600"))
 MIN_ENERGY_THRESHOLD = int(os.getenv("MIN_ENERGY_THRESHOLD", "450"))
@@ -128,6 +143,12 @@ VAD_MULTIPLIER = float(os.getenv("VAD_MULTIPLIER", "1.5"))
 SILENCE_TIMEOUT = float(os.getenv("SILENCE_TIMEOUT", "1.5"))
 MAX_RECORD_SECONDS = int(os.getenv("MAX_RECORD_SECONDS", "30"))
 PRE_SPEECH_BUFFER = int(os.getenv("PRE_SPEECH_BUFFER", "10"))
+SILERO_VAD_ENABLED = os.getenv("SILERO_VAD_ENABLED", "true").lower() in ("true", "1", "yes")
+SILERO_VAD_THRESHOLD = float(os.getenv("SILERO_VAD_THRESHOLD", "0.45"))
+SILERO_VAD_MODEL_PATH = os.getenv(
+    "SILERO_VAD_MODEL_PATH",
+    os.path.join(BASE_DIR, "models", "wakeword", "silero_vad.onnx"),
+)
 
 # ==============================================================================
 # 🌐 服务与后端连接端点

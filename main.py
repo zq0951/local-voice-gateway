@@ -12,7 +12,13 @@ import wave
 import config
 from utils.audio import calc_rms
 from core.playback import GLOBAL_AUDIO_QUEUE, playback_worker, play_ding, get_is_playing
-from core.vad import record_audio_until_silence, create_microphone_stream, is_enrolling_event
+from core.vad import (
+    record_audio_until_silence,
+    create_microphone_stream,
+    is_enrolling_event,
+    set_active_input_device_info,
+)
+from core.audio_processor import SileroVADStream
 from core.speaker_verifier import SPEAKER_VERIFIER
 from core.wakeword import WAKEWORD_DETECTOR
 from core.stt import transcribe_audio, init_stt_engine
@@ -146,6 +152,21 @@ def main_voice_loop():
     logger.info(f"📌 当前触发模式: {config.TRIGGER_MODE}")
     logger.info(f"🎙️ 双工模式: {config.AUDIO_DUPLEX_MODE}")
     logger.info(f"🎚️ 麦克风软件增益: MIC_INPUT_GAIN={config.MIC_INPUT_GAIN:.2f}x (VAD={config.MIN_ENERGY_THRESHOLD}/{config.ENERGY_THRESHOLD})")
+    logger.info(f"🎛️ AGC={config.MIC_AGC_ENABLED}(target={config.MIC_AGC_TARGET_RMS}, max={config.MIC_AGC_MAX_GAIN}x) | SileroVAD={config.SILERO_VAD_ENABLED}(th={config.SILERO_VAD_THRESHOLD})")
+    if os.name == "nt":
+        try:
+            import pyaudio
+            _pa = pyaudio.PyAudio()
+            try:
+                _kw = str(getattr(config, "CAPTURE_DEVICE_KEYWORD", "") or "").strip()
+                _idx, _name, _api = AudioDeviceManager.resolve_pyaudio_input_device(
+                    _pa, keyword=_kw, sample_rate=config.SAMPLE_RATE, channels=config.CHANNELS
+                )
+                set_active_input_device_info(_idx, _name, _api, keyword=_kw, log_change=True)
+            finally:
+                _pa.terminate()
+        except Exception as e:
+            logger.warning(f"⚠️ 启动阶段探测 PyAudio 输入设备失败: {e}")
     
     # 预载声纹与唤醒模型
     SPEAKER_VERIFIER.reload_profiles()
@@ -302,6 +323,7 @@ def main_voice_loop():
                 trigger_type = None
                 matched_speaker = None
 
+                vad_stream = SileroVADStream(sample_rate=config.SAMPLE_RATE)
                 vad_frames = []
                 pre_buffer = []
                 is_speaking = False
@@ -345,22 +367,40 @@ def main_voice_loop():
                             break
 
                         # -------------------------------------------------
-                        # 触发路径 2: 主人声纹免唤醒检测 (VAD 人声切片 + CAM++ 声纹)
+                        # 触发路径 2: 主人声纹免唤醒检测 (Silero VAD 人声切片 + CAM++ 声纹)
                         # -------------------------------------------------
                         rms = calc_rms(raw, config.SAMPLE_WIDTH)
-                        if noise_floor == 0:
-                            noise_floor = rms
-                        else:
-                            noise_floor = (1 - alpha) * noise_floor + alpha * rms
-                        calibrated_threshold = max(config.MIN_ENERGY_THRESHOLD, noise_floor * (config.VAD_MULTIPLIER * (1.8 if get_is_playing() else 1.0)))
-
+                        vad_prob = vad_stream.process_pcm(raw)
+                        playing = get_is_playing()
                         now = time.time()
+
+                        if vad_prob is not None:
+                            base_prob_th = float(getattr(config, "SILERO_VAD_THRESHOLD", 0.45))
+                            prob_th = min(0.85, base_prob_th + 0.25) if playing else base_prob_th
+                            min_rms = max(120.0, float(config.MIN_ENERGY_THRESHOLD) * 0.4)
+                            speech_start_hit = (vad_prob >= prob_th and rms >= min_rms)
+                            speech_quiet_hit = (vad_prob < (prob_th * 0.65))
+                        else:
+                            speech_start_hit = False
+                            speech_quiet_hit = False
+
                         if not is_speaking:
+                            if vad_prob is None:
+                                if noise_floor == 0:
+                                    noise_floor = rms
+                                else:
+                                    noise_floor = (1 - alpha) * noise_floor + alpha * rms
+                                calibrated_threshold = max(
+                                    config.MIN_ENERGY_THRESHOLD,
+                                    noise_floor * (config.VAD_MULTIPLIER * (1.8 if playing else 1.0)),
+                                )
+                                speech_start_hit = (rms > calibrated_threshold and rms > config.MIN_ENERGY_THRESHOLD)
+
                             pre_buffer.append(raw)
                             if len(pre_buffer) > 4: # 保留 320ms 前置静音/辅音缓冲
                                 pre_buffer.pop(0)
 
-                            if rms > calibrated_threshold and rms > config.MIN_ENERGY_THRESHOLD:
+                            if speech_start_hit:
                                 is_speaking = True
                                 speech_start = now
                                 silence_start = None
@@ -368,41 +408,50 @@ def main_voice_loop():
                                 pre_buffer = []
                         else:
                             vad_frames.append(raw)
-                            if rms < (calibrated_threshold * 0.8):
+                            if vad_prob is None:
+                                speech_quiet_hit = (rms < (calibrated_threshold * 0.8))
+
+                            finalize_reason = None
+                            if speech_quiet_hit:
                                 if silence_start is None:
                                     silence_start = now
                                 elif now - silence_start > config.SILENCE_TIMEOUT:
-                                    # 用户整句话讲完了！
-                                    total_duration = len(vad_frames) * 0.08
-                                    if total_duration >= 0.8: # 至少 0.8s 有效音频段
-                                        with wave.open(temp_wav_path, 'wb') as wf:
-                                            wf.setnchannels(config.CHANNELS)
-                                            wf.setsampwidth(config.SAMPLE_WIDTH)
-                                            wf.setframerate(config.SAMPLE_RATE)
-                                            wf.writeframes(b''.join(vad_frames))
-
-                                        is_matched, speaker, vp_score = SPEAKER_VERIFIER.verify(temp_wav_path)
-                                        if is_matched:
-                                            trigger_type = "voiceprint"
-                                            matched_speaker = speaker
-                                            logger.info(f"✨ [混合模式 - 路径2] 主人声纹免唤醒直接触发! ({speaker}, 置信度={vp_score:.2f})")
-                                            if config.AUDIO_DUPLEX_MODE == "full" and is_tts_active():
-                                                stop_tts()
-                                            play_ding()
-                                            break
-                                        else:
-                                            logger.debug(f"混合模式: 说话人非主人 (最佳: {speaker}, 分数={vp_score:.2f})，继续监听")
-                                    # 重置 VAD 状态
-                                    is_speaking = False
-                                    vad_frames = []
-                                    silence_start = None
+                                    finalize_reason = "silence"
                             else:
                                 silence_start = None
 
-                            if speech_start and (now - speech_start > config.MAX_RECORD_SECONDS):
+                            if finalize_reason is None and speech_start and (now - speech_start > config.MAX_RECORD_SECONDS):
+                                logger.info(f"⏰ [混合模式-VAD] 达到最大连续录音时长 {config.MAX_RECORD_SECONDS}s，截断并送入声纹验证")
+                                finalize_reason = "max_duration"
+
+                            if finalize_reason is not None:
+                                # 用户整句话讲完了（或达到最长时长截断）
+                                total_duration = len(vad_frames) * 0.08
+                                if total_duration >= 0.8: # 至少 0.8s 有效音频段
+                                    with wave.open(temp_wav_path, 'wb') as wf:
+                                        wf.setnchannels(config.CHANNELS)
+                                        wf.setsampwidth(config.SAMPLE_WIDTH)
+                                        wf.setframerate(config.SAMPLE_RATE)
+                                        wf.writeframes(b''.join(vad_frames))
+
+                                    is_matched, speaker, vp_score = SPEAKER_VERIFIER.verify(temp_wav_path)
+                                    if is_matched:
+                                        trigger_type = "voiceprint"
+                                        matched_speaker = speaker
+                                        logger.info(f"✨ [混合模式 - 路径2] 主人声纹免唤醒直接触发! ({speaker}, 置信度={vp_score:.2f}, reason={finalize_reason})")
+                                        if config.AUDIO_DUPLEX_MODE == "full" and is_tts_active():
+                                            stop_tts()
+                                        play_ding()
+                                        vad_stream.reset()
+                                        break
+                                    else:
+                                        logger.info(f"🚫 [混合模式-声纹未通过]: 最佳={speaker}, 分数={vp_score:.2f} < 门限")
+                                # 重置 VAD 状态
                                 is_speaking = False
                                 vad_frames = []
                                 silence_start = None
+                                speech_start = None
+                                vad_stream.reset()
 
                 finally:
                     try:

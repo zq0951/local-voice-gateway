@@ -48,29 +48,33 @@ def filter_symbols(text):
     text = _TABLE_RULE_RE.sub('', text)
     text = _QUOTE_HEADING_RE.sub('', text)
 
-    # 3. 符号口语化预处理
+    # 3. 先移除 Markdown 装饰符，避免 '**' 等被误当成乘号口语化
+    text = text.replace('**', '')
+    text = text.replace('__', '')
+    text = text.replace('~~', '')
+    text = re.sub(r'^[-\*\#]\s*', '', text, flags=re.MULTILINE)
+
+    # 4. 符号口语化预处理 (算术运算符仅在数字表达式中朗读，避免英文连字符/路径误读)
     symbol_map = {
         '℃': '度',
         '~': '到',
         '～': '到',
         '%': '百分之',
         ':': '：',
-        '+': '加',
-        '-': '减',
-        '*': '乘',
-        '/': '除',
-        '=': '等于',
         '>': '大于',
-        '<': '小于'
+        '<': '小于',
     }
     for k, v in symbol_map.items():
         text = text.replace(k, v)
 
-    # 4. 移除 Markdown 装饰符
-    text = text.replace('**', '')
-    text = text.replace('__', '')
-    text = text.replace('~~', '')
-    text = re.sub(r'^[-\*\#]\s*', '', text, flags=re.MULTILINE)
+    _math_words = {'+': '加', '-': '减', '*': '乘', '/': '除以', '=': '等于'}
+    text = re.sub(
+        r'(?<=\d)\s*([+\-*/=])\s*(?=\d)',
+        lambda m: _math_words[m.group(1)],
+        text,
+    )
+    # 非算术位置的连字符与路径分隔符转为空格，避免念成“减/除”或粘连词干
+    text = re.sub(r'[-/\\]+', ' ', text)
 
     # 5. 移除注释风格的括号内容
     text = re.sub(

@@ -13,13 +13,16 @@ from core.speaker_verifier import SPEAKER_VERIFIER
 
 logger = logging.getLogger("LocalVoiceGateway")
 
-# 推荐经典诗词名句 (平仄起伏分明、开闭音节兼备、声母韵母全面覆盖，极利于 CAM++ 提取高辨识度声纹特征)
+# 贴近日常交互与指令语气的自然中文短句 (默认取前 5 句，支持 steps 3~8)
 DEFAULT_ENROLL_PROMPTS = [
-    "请清晰朗读：大鹏一日同风起，扶摇直上九万里",
-    "请清晰朗读：海上生明月，天涯共此时",
-    "请清晰朗读：会当凌绝顶，一览众山小",
-    "请清晰朗读：长风破浪会有时，直挂云帆济沧海",
-    "请清晰朗读：莫道前路无知己，天下谁人不识君"
+    "请用平时说话的语气读：帮我看看今天的待办事项，顺便查一下现在几点了",
+    "请用平时说话的语气读：把客厅的灯光调暗一点，空调温度设为二十六度",
+    "请用平时说话的语气读：记一下，明天上午九点半要开会，提前十分钟提醒我",
+    "请用平时说话的语气读：最近天气变化挺大的，出门记得带伞，别忘关窗户",
+    "请用平时说话的语气读：停一下，先别播报了，刚才那段内容我再确认一遍",
+    "请用平时说话的语气读：帮我整理一下桌面文件，把昨天的日志归档保存",
+    "请用平时说话的语气读：周末有空去散散步，顺路买点水果和牛奶带回家",
+    "请用平时说话的语气读：搜索一下最新的技术文档，重点总结核心改动给我",
 ]
 
 class EnrollmentSession:
@@ -50,7 +53,7 @@ class EnrollmentSession:
 class VoiceprintManager:
     def __init__(self):
         self.sessions: Dict[str, EnrollmentSession] = {}
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self.is_enrolling_event = is_enrolling_event
         self.clean_orphaned_dirs()
 
@@ -80,12 +83,15 @@ class VoiceprintManager:
         if not speaker_name or speaker_name.startswith(("_", ".")) or any(c in speaker_name for c in r'\/:*?"<>|'):
             raise ValueError(f"说话人名称非法或不能以 '_' / '.' 开头: '{speaker_name}'")
 
+        expired_sessions: List[EnrollmentSession] = []
         with self._lock:
-            # 清理超时的陈旧会话 (> 10 分钟)
+            # 清理超时的陈旧会话 (> 10 分钟)：先摘除，释放全局锁后再清理磁盘，避免死锁
             now = time.time()
-            expired = [sid for sid, s in self.sessions.items() if now - s.created_at > 600]
-            for sid in expired:
-                self.abort_session(sid)
+            expired_ids = [sid for sid, s in self.sessions.items() if now - s.created_at > 600]
+            for sid in expired_ids:
+                old = self.sessions.pop(sid, None)
+                if old is not None:
+                    expired_sessions.append(old)
 
             session_id = str(uuid.uuid4())[:8]
             session = EnrollmentSession(session_id, speaker_name, total_steps)
@@ -97,7 +103,15 @@ class VoiceprintManager:
             time.sleep(0.2)
 
             logger.info(f"🎙️ [声纹录入] 会话启动: {session_id}, 说话人: {speaker_name}, 总步骤: {session.total_steps}")
-            return session.to_dict()
+            result = session.to_dict()
+
+        for old in expired_sessions:
+            with old.lock:
+                if os.path.exists(old.temp_dir):
+                    shutil.rmtree(old.temp_dir, ignore_errors=True)
+            logger.info(f"🧹 [声纹录入] 已清理超时旧会话: {old.session_id}")
+
+        return result
 
     def record_step(self, session_id: str) -> dict:
         """执行单步短语麦克风录制并提取声纹特征 (会话全程持锁防止并发重入)"""
@@ -114,13 +128,33 @@ class VoiceprintManager:
             out_wav = os.path.join(session.temp_dir, f"step_{step_idx + 1}.wav")
 
             logger.info(f"🎤 [声纹录入] 开始录制第 {step_idx + 1}/{session.total_steps} 句: {session.prompts[step_idx]}")
-            recorded_path, rms = record_audio_until_silence(out_wav, allow_enrolling=True)
+            step_timeout = float(getattr(config, "ENROLL_STEP_TIMEOUT", 20))
+            recorded_path, rms = record_audio_until_silence(
+                out_wav, allow_enrolling=True, listen_timeout=step_timeout
+            )
 
             if not recorded_path or not os.path.exists(recorded_path):
                 return {
                     "success": False,
                     "error": "未采集到有效声音，请靠近麦克风重新朗读",
                     "message": "未采集到有效声音，请靠近麦克风重新朗读",
+                    **session.to_dict()
+                }
+
+            # 时长质量守卫: 过滤过短误触片段，防止污染声纹质心
+            duration = float(SPEAKER_VERIFIER._get_audio_duration(recorded_path))
+            if duration < 1.0:
+                try:
+                    os.remove(recorded_path)
+                except OSError:
+                    pass
+                msg = f"录音过短 ({duration:.1f}s < 1.0s)，请完整清晰朗读整句"
+                logger.warning(f"⚠️ [声纹录入] 第 {step_idx + 1} 步被拒绝: {msg}")
+                return {
+                    "success": False,
+                    "error": msg,
+                    "message": msg,
+                    "duration_sec": round(duration, 2),
                     **session.to_dict()
                 }
 
@@ -134,6 +168,22 @@ class VoiceprintManager:
                     **session.to_dict()
                 }
 
+            # 削波检测 (仅提示告警，不中断录入)
+            quality_warning = None
+            try:
+                import wave
+                with wave.open(recorded_path, "rb") as wf:
+                    raw_frames = wf.readframes(wf.getnframes())
+                if raw_frames:
+                    pcm = np.frombuffer(raw_frames, dtype=np.int16)
+                    if pcm.size > 0:
+                        clip_ratio = float(np.mean(np.abs(pcm) >= 31000))
+                        if clip_ratio > 0.03:
+                            quality_warning = "检测到音量偏大或轻微削波，可稍微远离麦克风"
+                            logger.warning(f"⚠️ [声纹录入] 第 {step_idx + 1} 步削波告警: clip_ratio={clip_ratio:.3f}")
+            except Exception:
+                pass
+
             if isinstance(emb, list):
                 emb = emb[0]
 
@@ -144,18 +194,22 @@ class VoiceprintManager:
             session.embeddings.append(emb)
             session.current_step += 1
 
-            logger.info(f"✅ [声纹录入] 第 {step_idx + 1} 步成功采集 (RMS={int(rms)})")
+            logger.info(f"✅ [声纹录入] 第 {step_idx + 1} 步成功采集 (RMS={int(rms)}, 时长={duration:.2f}s)")
 
             is_final = session.current_step >= session.total_steps
-            return {
+            res = {
                 "success": True,
                 "step": step_idx + 1,
                 "rms": int(rms),
+                "duration_sec": round(duration, 2),
                 "is_final_step": is_final,
                 "next_step": session.current_step,
                 "next_prompt": session.prompts[session.current_step] if not is_final else None,
                 **session.to_dict()
             }
+            if quality_warning:
+                res["quality_warning"] = quality_warning
+            return res
 
     def finish_session(self, session_id: str) -> dict:
         """完成录入，执行离群样本检测与剔除，保存至正式声纹库并热重载 (会话持锁)"""
@@ -193,15 +247,26 @@ class VoiceprintManager:
                     discarded_idx = min_idx
                     logger.warning(f"⚠️ [离群剔除] 发现样本 {min_idx + 1} 相似度较低 ({mean_sims[min_idx]:.4f} < 0.60)，已自动剔除")
 
-                # 建立正式说话人目录 (若已存在，彻底清理旧样本防止新旧混杂导致质心污染)
+                # 建立正式说话人目录 (若已存在旧样本，先自动备份再清理，防新旧混杂与误删)
                 target_dir = os.path.join(config.VOICE_PROFILES_DIR, session.speaker_name)
+                backup_name = None
                 if os.path.exists(target_dir):
-                    for old_f in os.listdir(target_dir):
-                        if old_f.endswith(".wav"):
-                            try:
-                                os.remove(os.path.join(target_dir, old_f))
-                            except Exception as e:
-                                logger.warning(f"清理旧样本失败: {e}")
+                    old_wavs = [f for f in os.listdir(target_dir) if f.endswith(".wav")]
+                    if old_wavs:
+                        backup_name = f"_backup_{session.speaker_name}_{time.strftime('%Y%m%d_%H%M%S')}"
+                        backup_dir = os.path.join(config.VOICE_PROFILES_DIR, backup_name)
+                        if os.path.exists(backup_dir):
+                            backup_name = f"{backup_name}_{session.session_id}"
+                            backup_dir = os.path.join(config.VOICE_PROFILES_DIR, backup_name)
+                        os.makedirs(backup_dir, exist_ok=True)
+                        for old_f in old_wavs:
+                            shutil.copy2(os.path.join(target_dir, old_f), os.path.join(backup_dir, old_f))
+                        logger.info(f"📦 [声纹备份] 已自动备份 '{session.speaker_name}' 的 {len(old_wavs)} 条旧样本至 {backup_name}")
+                    for old_f in old_wavs:
+                        try:
+                            os.remove(os.path.join(target_dir, old_f))
+                        except Exception as e:
+                            logger.warning(f"清理旧样本失败: {e}")
                 os.makedirs(target_dir, exist_ok=True)
 
                 saved_count = 0
@@ -221,7 +286,8 @@ class VoiceprintManager:
                     "speaker": session.speaker_name,
                     "saved_samples": saved_count,
                     "discarded_outlier": discarded_idx is not None,
-                    "similarity_scores": mean_sims
+                    "similarity_scores": mean_sims,
+                    "backup_dir": backup_name,
                 }
         finally:
             self.cleanup_session(session_id)

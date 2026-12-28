@@ -142,6 +142,100 @@ class AudioDeviceManager:
         sorted_devs = sorted(devices, key=score_device, reverse=True)
         return sorted_devs[0]
 
+    @staticmethod
+    def resolve_pyaudio_input_device(p, keyword: str = "", sample_rate: int = 16000, channels: int = 1):
+        """
+        在 Windows/跨平台 PyAudio 环境下按关键词解析最佳输入设备索引。
+        返回: (device_index_or_None, resolved_name, host_api_name)
+        """
+        def _get_host_api_name(host_api_idx) -> str:
+            try:
+                api_info = p.get_host_api_info_by_index(int(host_api_idx))
+                return str(api_info.get("name", "unknown"))
+            except Exception:
+                return "unknown"
+
+        default_idx = None
+        default_name = "default"
+        default_api = "unknown"
+        try:
+            d_info = p.get_default_input_device_info()
+            default_idx = int(d_info.get("index"))
+            default_name = str(d_info.get("name", f"Mic_{default_idx}"))
+            default_api = _get_host_api_name(d_info.get("hostApi", 0))
+        except Exception:
+            pass
+
+        kw = str(keyword or "").strip().lower()
+        if not kw:
+            return None, default_name, default_api
+
+        def _host_api_score(api_name: str) -> int:
+            low = api_name.lower()
+            if "mme" in low:
+                return 100
+            if "directsound" in low:
+                return 80
+            if any(k in low for k in ("core audio", "alsa", "pulse")):
+                return 70
+            if "wasapi" in low:
+                return 20
+            if "wdm-ks" in low:
+                return -50
+            return 0
+
+        candidates = []
+        try:
+            count = int(p.get_device_count())
+        except Exception:
+            count = 0
+
+        for i in range(count):
+            try:
+                info = p.get_device_info_by_index(i)
+            except Exception:
+                continue
+            if int(info.get("maxInputChannels", 0) or 0) < int(channels):
+                continue
+            name = str(info.get("name", f"Mic_{i}"))
+            if kw not in name.lower():
+                continue
+            api_name = _get_host_api_name(info.get("hostApi", 0))
+            score = _host_api_score(api_name)
+            if default_idx is not None and i == default_idx and "wdm-ks" not in api_name.lower():
+                score += 10
+            candidates.append((score, i, name, api_name))
+
+        if not candidates:
+            logger.warning(
+                f"⚠️ 未找到匹配关键词 '{keyword}' 的 PyAudio 输入设备，回退系统默认: {default_name} ({default_api})"
+            )
+            return None, default_name, default_api
+
+        candidates.sort(key=lambda item: (item[0], -item[1]), reverse=True)
+
+        pa_int16 = 8  # pyaudio.paInt16
+        try:
+            import pyaudio
+            pa_int16 = pyaudio.paInt16
+        except Exception:
+            pass
+
+        for _, idx, name, api_name in candidates:
+            try:
+                if p.is_format_supported(
+                    float(sample_rate),
+                    input_device=idx,
+                    input_channels=int(channels),
+                    input_format=pa_int16,
+                ):
+                    return idx, name, api_name
+            except Exception:
+                continue
+
+        _, best_idx, best_name, best_api = candidates[0]
+        return best_idx, best_name, best_api
+
     @classmethod
     def auto_configure_alsa(cls, force=False):
         """
