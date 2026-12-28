@@ -109,11 +109,21 @@ class TestSileroVADStream(unittest.TestCase):
         self.assertLess(max(probs), 0.45)
 
     def test_real_speech_sample_hits_high_probability(self):
-        profile_dir = os.path.join(BASE_DIR, "models", "voice_profiles", "小鹏")
-        wavs = sorted(f for f in os.listdir(profile_dir) if f.endswith(".wav")) if os.path.isdir(profile_dir) else []
-        if not wavs:
+        profiles_root = os.path.join(BASE_DIR, "models", "voice_profiles")
+        sample_path = None
+        if os.path.isdir(profiles_root):
+            for entry in sorted(os.listdir(profiles_root)):
+                if entry.startswith("_backup_"):
+                    continue
+                profile_dir = os.path.join(profiles_root, entry)
+                if not os.path.isdir(profile_dir):
+                    continue
+                wavs = sorted(f for f in os.listdir(profile_dir) if f.endswith(".wav"))
+                if wavs:
+                    sample_path = os.path.join(profile_dir, wavs[0])
+                    break
+        if not sample_path:
             self.skipTest("no voice profile wav found")
-        sample_path = os.path.join(profile_dir, wavs[0])
 
         vad = SileroVADStream(sample_rate=16000)
         with wave.open(sample_path, "rb") as wf:
